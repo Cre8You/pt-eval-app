@@ -43,10 +43,33 @@ from pt_app_utils import validate_ai_output
 # アプリのバージョン情報
 APP_VERSION = "1.6.0"
 APP_UPDATED_DATE = "2026年12月6日"
-APP_UPDATE_SUMMARY = "スペシャルテスト追加・MMT出力から髄節を削除"
+APP_UPDATE_SUMMARY = "入力画面をタブ化・スペシャルテスト追加・MMT出力から髄節を削除"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
+
+# 見やすさのための表示調整（診療の合間に素早く押せるよう、文字・ボタン・タブを大きめにする）
+st.markdown(
+    """
+<style>
+html, body, [data-testid="stAppViewContainer"] { font-size: 17px; }
+[data-testid="stWidgetLabel"] p { font-size: 1.02rem; }
+[data-testid="stCheckbox"] label p { font-size: 1.02rem; }
+[role="tablist"] { gap: 0.4rem; flex-wrap: wrap; }
+[data-testid="stTab"] {
+    padding: 0.5rem 0.8rem;
+    border-radius: 0.6rem 0.6rem 0 0;
+    background-color: rgba(128, 128, 128, 0.08);
+}
+[data-testid="stTab"] p { font-size: 1.1rem; font-weight: 700; }
+[data-testid="stTab"][aria-selected="true"] { background-color: rgba(255, 75, 75, 0.12); }
+[data-testid="stButton"] button, [data-testid="stDownloadButton"] button { min-height: 3rem; font-size: 1.1rem; font-weight: 700; }
+[data-testid="stButton"] button p, [data-testid="stDownloadButton"] button p { font-size: 1.1rem; font-weight: 700; }
+[data-testid="stSidebar"] [data-testid="stButton"] button p { font-size: 1rem; }
+</style>
+""",
+    unsafe_allow_html=True,
+)
 
 # 関節ごとの評価項目定義
 JOINT_CONFIG = {
@@ -414,578 +437,595 @@ with st.sidebar:
 # --- メインエリア：評価入力 ---
 st.header(f"【{joint}】の評価入力")
 
-# 疼痛（NRS）
-st.subheader("⚡ 疼痛 (NRS 0-10)")
-c_nrs1, c_nrs2, c_nrs3, _ = st.columns([1, 1, 1, 3])
-
-# 💡【修正】この1行を復活させました！
-nrs_options = list(range(11))
-
-with c_nrs1: nrs_rest = st.selectbox("安静時NRS", nrs_options, index=0)
-with c_nrs2: nrs_night = st.selectbox("夜間時NRS", nrs_options, index=0)
-with c_nrs3: nrs_move = st.selectbox("動作時NRS", nrs_options, index=0)
-
-pain_notes = st.text_area("疼痛に関する特記事項（部位、性質、放散痛など）", height=80, placeholder="例：右L5領域から下腿外側にかけての放散痛あり。")
-
-st.divider()
-
-rom_results = {s: {} for s in sides_to_eval}
-rom_pain_results = {s: {} for s in sides_to_eval}
-endfeel_results = {s: {} for s in sides_to_eval}
-mmt_results = {s: {} for s in sides_to_eval}
-sensory_results = {s: {} for s in sides_to_eval}
-special_results = {s: {} for s in sides_to_eval}
-check_results = {s: {} for s in sides_to_eval}
-
-needs_ef = joint not in ["頸部", "腰部"]
-EF_OPTIONS = ["骨", "靭帯", "筋", "軟部組織"]
-
-# ROM入力
-st.subheader("📐 関節可動域 (ROM)")
-st.caption(
-    "括弧内は、日本リハビリテーション医学会ほか"
-    "『関節可動域表示ならびに測定法（2022年4月改訂）』による参考可動域です。"
-    "正常・異常を断定する値ではなく、年齢、性別、測定肢位、左右差などを含めて判断してください。"
-    "各入力欄の（?）に基本軸・移動軸を表示しています。"
+# 入力項目が多いため、診療の合間でも目的の欄にすぐ移動できるようタブで区切る
+# （タブを切り替えても入力内容は保持される）
+tab_pain_rom, tab_strength, tab_tests, tab_adl, tab_generate = st.tabs(
+    ["① 疼痛・可動域", "② 筋力・バランス", "③ 感覚・テスト", "④ 動作・ADL・情報", "⑤ 確認・生成"]
 )
-rom_axes_rows = [
-    f"| {item} | {format_measurement_value(ref)}° | {axes[0]} | {axes[1]} |"
-    for item, ref in JOINT_CONFIG[joint]["rom"].items()
-    if ref is not None and (axes := ROM_MEASUREMENT_AXES.get(joint, {}).get(item))
-]
-if rom_axes_rows:
-    with st.expander("📏 参考可動域・基本軸・移動軸の一覧"):
-        st.markdown(
-            "| 項目 | 参考可動域 | 基本軸 | 移動軸 |\n|---|---|---|---|\n"
-            + "\n".join(rom_axes_rows)
-        )
-current_rom_group = None
-for item, ref in JOINT_CONFIG[joint]["rom"].items():
-    rom_group = ROM_GROUP_BY_ITEM.get(joint, {}).get(item)
-    if rom_group is not None and rom_group != current_rom_group:
-        st.markdown(f"#### {rom_group}")
-        current_rom_group = rom_group
-    rom_display_name = format_rom_display_name(item, ref)
-    rom_help = format_rom_measurement_help(ref, ROM_MEASUREMENT_AXES.get(joint, {}).get(item))
-    is_median_item = (joint == "腰部" and item in ["屈曲", "伸展", "右側屈", "左側屈", "右回旋", "左回旋"]) or joint == "頸部"
-    
-    if is_median_item:
-        if needs_ef:
-            c_val, c_pain, c_ef, _ = st.columns([1.5, 0.8, 2.5, 3])
-            with c_val: rom_results["正中"][item] = st.number_input(rom_display_name, value=None, step=1, format="%d", placeholder="未測定", key=f"c_{item}", help=rom_help)
-            with c_pain:
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                rom_pain_results["正中"][item] = st.checkbox("疼痛あり", key=f"cpain_{item}")
-            with c_ef:
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                endfeel_results["正中"][item] = st.multiselect("End-Feel", EF_OPTIONS, key=f"ef_c_{item}", label_visibility="collapsed", placeholder="EFを選択")
-        else:
-            c_val, c_pain, _ = st.columns([1.5, 0.8, 5.7])
-            with c_val: rom_results["正中"][item] = st.number_input(rom_display_name, value=None, step=1, format="%d", placeholder="未測定", key=f"c_{item}", help=rom_help)
-            with c_pain:
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                rom_pain_results["正中"][item] = st.checkbox("疼痛あり", key=f"cpain_{item}")
-    elif side == "両側":
-        if needs_ef:
-            cr_val, cr_pain, cr_ef, cl_val, cl_pain, cl_ef, _ = st.columns([1.5, 0.8, 2.5, 1.5, 0.8, 2.5, 1])
-            if item == "内旋(結帯)":
-                opts = ["Th4-8", "Th9-12", "L1-5", "仙骨", "腸骨"]
-                with cr_val: rom_results["右"][item] = st.selectbox(f"【右】{rom_display_name}", opts, index=None, key=f"r_{item}", placeholder="未測定")
-                with cl_val: rom_results["左"][item] = st.selectbox(f"【左】{rom_display_name}", opts, index=None, key=f"l_{item}", placeholder="未測定")
-            else:
-                with cr_val: rom_results["右"][item] = st.number_input(f"【右】{rom_display_name}", value=None, step=1, format="%d", placeholder="未測定", key=f"r_{item}", help=rom_help)
-                with cl_val: rom_results["左"][item] = st.number_input(f"【左】{rom_display_name}", value=None, step=1, format="%d", placeholder="未測定", key=f"l_{item}", help=rom_help)
-            with cr_pain:
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                rom_pain_results["右"][item] = st.checkbox("疼痛あり", key=f"rpain_{item}")
-            with cl_pain:
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                rom_pain_results["左"][item] = st.checkbox("疼痛あり", key=f"lpain_{item}")
-            with cr_ef:
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                endfeel_results["右"][item] = st.multiselect("EF", EF_OPTIONS, key=f"ef_r_{item}", label_visibility="collapsed", placeholder="右EF")
-            with cl_ef:
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                endfeel_results["左"][item] = st.multiselect("EF", EF_OPTIONS, key=f"ef_l_{item}", label_visibility="collapsed", placeholder="左EF")
-        else:
-            cr_val, cr_pain, cl_val, cl_pain, _ = st.columns([1.5, 0.8, 1.5, 0.8, 3.4])
-            if item == "内旋(結帯)":
-                opts = ["Th4-8", "Th9-12", "L1-5", "仙骨", "腸骨"]
-                with cr_val: rom_results["右"][item] = st.selectbox(f"【右】{rom_display_name}", opts, index=None, key=f"r_{item}", placeholder="未測定")
-                with cl_val: rom_results["左"][item] = st.selectbox(f"【左】{rom_display_name}", opts, index=None, key=f"l_{item}", placeholder="未測定")
-            else:
-                with cr_val: rom_results["右"][item] = st.number_input(f"【右】{rom_display_name}", value=None, step=1, format="%d", placeholder="未測定", key=f"r_{item}", help=rom_help)
-                with cl_val: rom_results["左"][item] = st.number_input(f"【左】{rom_display_name}", value=None, step=1, format="%d", placeholder="未測定", key=f"l_{item}", help=rom_help)
-            with cr_pain:
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                rom_pain_results["右"][item] = st.checkbox("疼痛あり", key=f"rpain_{item}")
-            with cl_pain:
-                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
-                rom_pain_results["左"][item] = st.checkbox("疼痛あり", key=f"lpain_{item}")
 
-st.divider()
+with tab_pain_rom:
+    # 疼痛（NRS）
+    st.subheader("⚡ 疼痛 (NRS 0-10)")
+    c_nrs1, c_nrs2, c_nrs3, _ = st.columns([1, 1, 1, 3])
 
-# 関節弛緩性テスト
-st.subheader("🧬 関節弛緩性テスト")
-st.caption("東大式全身関節弛緩性テスト（7点満点）")
+    # 💡【修正】この1行を復活させました！
+    nrs_options = list(range(11))
 
-laxity_area, _ = st.columns([3, 2], gap="small")
-with laxity_area:
-    st.markdown("#### 左右評価項目")
-    st.caption("該当する側にチェックしてください。片側につき0.5点です。")
-    description_header, right_header, left_header = st.columns([5, 1, 1], gap="small")
-    with description_header:
-        st.markdown("**判定基準**")
-    with right_header:
-        st.markdown("**右**")
-    with left_header:
-        st.markdown("**左**")
+    with c_nrs1: nrs_rest = st.selectbox("安静時NRS", nrs_options, index=0)
+    with c_nrs2: nrs_night = st.selectbox("夜間時NRS", nrs_options, index=0)
+    with c_nrs3: nrs_move = st.selectbox("動作時NRS", nrs_options, index=0)
 
-    laxity_bilateral_results = {}
-    for item, criterion in LAXITY_BILATERAL_TESTS.items():
-        item_key = LAXITY_BILATERAL_KEYS[item]
-        description_column, right_column, left_column = st.columns([5, 1, 1], gap="small")
-        with description_column:
-            st.markdown(f"**{item}**：{criterion}")
-        with right_column:
-            right_positive = st.checkbox(
-                f"{item} 右：該当する",
-                key=f"laxity_bilateral_{item_key}_right",
-                label_visibility="collapsed",
-            )
-        with left_column:
-            left_positive = st.checkbox(
-                f"{item} 左：該当する",
-                key=f"laxity_bilateral_{item_key}_left",
-                label_visibility="collapsed",
-            )
-        laxity_bilateral_results[item] = {"右": right_positive, "左": left_positive}
+    pain_notes = st.text_area("疼痛に関する特記事項（部位、性質、放散痛など）", height=80, placeholder="例：右L5領域から下腿外側にかけての放散痛あり。")
 
-    st.markdown("#### 単独評価項目")
-    st.caption("脊柱と股関節は、それぞれ陽性で1点です。")
-    laxity_single_results = {}
-    for item, criterion in LAXITY_SINGLE_TESTS.items():
-        item_key = LAXITY_SINGLE_KEYS[item]
-        description_column, check_column = st.columns([5, 2], gap="small")
-        with description_column:
-            st.markdown(f"**{item}**：{criterion}")
-        with check_column:
-            laxity_single_results[item] = st.checkbox(
-                "該当する",
-                key=f"laxity_single_{item_key}",
-            )
-
-laxity_score = calculate_laxity_score(laxity_bilateral_results, laxity_single_results)
-laxity_positive_items = []
-for item, side_results in laxity_bilateral_results.items():
-    positive_sides = [side_name for side_name, is_positive in side_results.items() if is_positive]
-    if len(positive_sides) == 2:
-        laxity_positive_items.append(f"{item}両側")
-    elif positive_sides:
-        laxity_positive_items.append(f"{item}{positive_sides[0]}")
-for item, is_positive in laxity_single_results.items():
-    if is_positive:
-        laxity_positive_items.append(item)
-
-st.metric("関節弛緩性スコア", f"{laxity_score:.1f} / {LAXITY_MAX_SCORE:.1f}")
-st.divider()
-
-# 筋柔軟性テスト
-thomas_r = thomas_l = ely_r = ely_l = k_ext_r = k_ext_l = False
-slr_ang_r = slr_ang_l = ffd_val = None
-
-if joint == "腰部":
-    st.subheader("🧘 筋柔軟性テスト")
-    c_ffd, _ = st.columns([1, 3])
-    with c_ffd:
-        ffd_val = st.number_input("FFD (cm)", value=None, step=0.1, format="%.1f", placeholder="0.0", key="ffd_val", help=FLEXIBILITY_TEST_HELP["FFD"])
-    
-    col_flex_r, col_flex_l, _ = st.columns([1, 1, 1])
-    with col_flex_r:
-        st.write("『右』")
-        thomas_r = st.checkbox("Thomasテスト (右)", key="thomas_r", help=FLEXIBILITY_TEST_HELP["Thomasテスト"])
-        ely_r = st.checkbox("Elyテスト (右)", key="ely_r", help=FLEXIBILITY_TEST_HELP["Elyテスト"])
-        k_ext_r = st.checkbox("90-90膝伸展テスト (右)", key="k_ext_r", help=FLEXIBILITY_TEST_HELP["90-90膝伸展テスト"])
-        slr_ang_r = st.number_input("SLR角度 (右)", value=None, step=1, format="%d", placeholder="70", key="slr_ang_r", help=FLEXIBILITY_TEST_HELP["SLR"])
-    with col_flex_l:
-        st.write("『左』")
-        thomas_l = st.checkbox("Thomasテスト (左)", key="thomas_l", help=FLEXIBILITY_TEST_HELP["Thomasテスト"])
-        ely_l = st.checkbox("Elyテスト (左)", key="ely_l", help=FLEXIBILITY_TEST_HELP["Elyテスト"])
-        k_ext_l = st.checkbox("90-90膝伸展テスト (左)", key="k_ext_l", help=FLEXIBILITY_TEST_HELP["90-90膝伸展テスト"])
-        slr_ang_l = st.number_input("SLR角度 (左)", value=None, step=1, format="%d", placeholder="70", key="slr_ang_l", help=FLEXIBILITY_TEST_HELP["SLR"])
     st.divider()
 
-# MMT入力
-st.subheader("💪 徒手筋力テスト (MMT)")
-st.caption(
-    "括弧内の髄節は主な神経根レベルの目安です。各筋は複数の神経根から支配を受けるため、"
-    "感覚・反射・症状分布などを含めて総合的に判断してください。"
-)
-mmt_opts = ["0", "1", "2", "3-", "3", "3+", "4", "5"]
-for item in JOINT_CONFIG[joint]["mmt"]:
-    mmt_display_name = format_mmt_display_name(item)
-    is_median_item = (joint == "腰部" and item in ["体幹屈筋群", "体幹伸筋群", "腹斜筋群"]) or (joint == "頸部" and item == "頚部伸筋群")
+    rom_results = {s: {} for s in sides_to_eval}
+    rom_pain_results = {s: {} for s in sides_to_eval}
+    endfeel_results = {s: {} for s in sides_to_eval}
+    mmt_results = {s: {} for s in sides_to_eval}
+    sensory_results = {s: {} for s in sides_to_eval}
+    special_results = {s: {} for s in sides_to_eval}
+    check_results = {s: {} for s in sides_to_eval}
+
+    needs_ef = joint not in ["頸部", "腰部"]
+    EF_OPTIONS = ["骨", "靭帯", "筋", "軟部組織"]
+
+    # ROM入力
+    st.subheader("📐 関節可動域 (ROM)")
+    st.caption(
+        "括弧内は、日本リハビリテーション医学会ほか"
+        "『関節可動域表示ならびに測定法（2022年4月改訂）』による参考可動域です。"
+        "正常・異常を断定する値ではなく、年齢、性別、測定肢位、左右差などを含めて判断してください。"
+        "各入力欄の（?）に基本軸・移動軸を表示しています。"
+    )
+    rom_axes_rows = [
+        f"| {item} | {format_measurement_value(ref)}° | {axes[0]} | {axes[1]} |"
+        for item, ref in JOINT_CONFIG[joint]["rom"].items()
+        if ref is not None and (axes := ROM_MEASUREMENT_AXES.get(joint, {}).get(item))
+    ]
+    if rom_axes_rows:
+        with st.expander("📏 参考可動域・基本軸・移動軸の一覧"):
+            st.markdown(
+                "| 項目 | 参考可動域 | 基本軸 | 移動軸 |\n|---|---|---|---|\n"
+                + "\n".join(rom_axes_rows)
+            )
+    current_rom_group = None
+    for item, ref in JOINT_CONFIG[joint]["rom"].items():
+        rom_group = ROM_GROUP_BY_ITEM.get(joint, {}).get(item)
+        if rom_group is not None and rom_group != current_rom_group:
+            st.markdown(f"#### {rom_group}")
+            current_rom_group = rom_group
+        rom_display_name = format_rom_display_name(item, ref)
+        rom_help = format_rom_measurement_help(ref, ROM_MEASUREMENT_AXES.get(joint, {}).get(item))
+        is_median_item = (joint == "腰部" and item in ["屈曲", "伸展", "右側屈", "左側屈", "右回旋", "左回旋"]) or joint == "頸部"
     
-    if is_median_item:
-        c1, _ = st.columns([1, 3])
-        with c1:
-            mmt_results["正中"][item] = st.selectbox(mmt_display_name, mmt_opts, index=None, key=f"mc_{item}")
-    elif side == "両側":
-        c1, c2, _ = st.columns([1, 1, 2])
-        with c1: mmt_results["右"][item] = st.selectbox(f"【右】{mmt_display_name}", mmt_opts, index=None, key=f"mr_{item}")
-        with c2: mmt_results["左"][item] = st.selectbox(f"【左】{mmt_display_name}", mmt_opts, index=None, key=f"ml_{item}")
+        if is_median_item:
+            if needs_ef:
+                c_val, c_pain, c_ef, _ = st.columns([1.5, 0.8, 2.5, 3])
+                with c_val: rom_results["正中"][item] = st.number_input(rom_display_name, value=None, step=1, format="%d", placeholder="未測定", key=f"c_{item}", help=rom_help)
+                with c_pain:
+                    st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                    rom_pain_results["正中"][item] = st.checkbox("疼痛あり", key=f"cpain_{item}")
+                with c_ef:
+                    st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                    endfeel_results["正中"][item] = st.multiselect("End-Feel", EF_OPTIONS, key=f"ef_c_{item}", label_visibility="collapsed", placeholder="EFを選択")
+            else:
+                c_val, c_pain, _ = st.columns([1.5, 0.8, 5.7])
+                with c_val: rom_results["正中"][item] = st.number_input(rom_display_name, value=None, step=1, format="%d", placeholder="未測定", key=f"c_{item}", help=rom_help)
+                with c_pain:
+                    st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                    rom_pain_results["正中"][item] = st.checkbox("疼痛あり", key=f"cpain_{item}")
+        elif side == "両側":
+            if needs_ef:
+                cr_val, cr_pain, cr_ef, cl_val, cl_pain, cl_ef, _ = st.columns([1.5, 0.8, 2.5, 1.5, 0.8, 2.5, 1])
+                if item == "内旋(結帯)":
+                    opts = ["Th4-8", "Th9-12", "L1-5", "仙骨", "腸骨"]
+                    with cr_val: rom_results["右"][item] = st.selectbox(f"【右】{rom_display_name}", opts, index=None, key=f"r_{item}", placeholder="未測定")
+                    with cl_val: rom_results["左"][item] = st.selectbox(f"【左】{rom_display_name}", opts, index=None, key=f"l_{item}", placeholder="未測定")
+                else:
+                    with cr_val: rom_results["右"][item] = st.number_input(f"【右】{rom_display_name}", value=None, step=1, format="%d", placeholder="未測定", key=f"r_{item}", help=rom_help)
+                    with cl_val: rom_results["左"][item] = st.number_input(f"【左】{rom_display_name}", value=None, step=1, format="%d", placeholder="未測定", key=f"l_{item}", help=rom_help)
+                with cr_pain:
+                    st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                    rom_pain_results["右"][item] = st.checkbox("疼痛あり", key=f"rpain_{item}")
+                with cl_pain:
+                    st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                    rom_pain_results["左"][item] = st.checkbox("疼痛あり", key=f"lpain_{item}")
+                with cr_ef:
+                    st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                    endfeel_results["右"][item] = st.multiselect("EF", EF_OPTIONS, key=f"ef_r_{item}", label_visibility="collapsed", placeholder="右EF")
+                with cl_ef:
+                    st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                    endfeel_results["左"][item] = st.multiselect("EF", EF_OPTIONS, key=f"ef_l_{item}", label_visibility="collapsed", placeholder="左EF")
+            else:
+                cr_val, cr_pain, cl_val, cl_pain, _ = st.columns([1.5, 0.8, 1.5, 0.8, 3.4])
+                if item == "内旋(結帯)":
+                    opts = ["Th4-8", "Th9-12", "L1-5", "仙骨", "腸骨"]
+                    with cr_val: rom_results["右"][item] = st.selectbox(f"【右】{rom_display_name}", opts, index=None, key=f"r_{item}", placeholder="未測定")
+                    with cl_val: rom_results["左"][item] = st.selectbox(f"【左】{rom_display_name}", opts, index=None, key=f"l_{item}", placeholder="未測定")
+                else:
+                    with cr_val: rom_results["右"][item] = st.number_input(f"【右】{rom_display_name}", value=None, step=1, format="%d", placeholder="未測定", key=f"r_{item}", help=rom_help)
+                    with cl_val: rom_results["左"][item] = st.number_input(f"【左】{rom_display_name}", value=None, step=1, format="%d", placeholder="未測定", key=f"l_{item}", help=rom_help)
+                with cr_pain:
+                    st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                    rom_pain_results["右"][item] = st.checkbox("疼痛あり", key=f"rpain_{item}")
+                with cl_pain:
+                    st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                    rom_pain_results["左"][item] = st.checkbox("疼痛あり", key=f"lpain_{item}")
 
-grip_strength_r = grip_strength_l = None
-if joint in GRIP_STRENGTH_JOINTS:
-    st.markdown("#### 握力")
-    grip_right_column, grip_left_column, _ = st.columns([1, 1, 2])
-    with grip_right_column:
-        grip_strength_r = st.number_input(
-            "右握力 (kg)",
-            min_value=0.0,
-            value=None,
-            step=0.1,
-            format="%.1f",
-            placeholder="未測定",
-            key="grip_strength_r",
-        )
-    with grip_left_column:
-        grip_strength_l = st.number_input(
-            "左握力 (kg)",
-            min_value=0.0,
-            value=None,
-            step=0.1,
-            format="%.1f",
-            placeholder="未測定",
-            key="grip_strength_l",
-        )
+    st.divider()
 
-grip_strength_items = format_grip_strength_items(
-    grip_strength_r,
-    grip_strength_l,
-)
+    # 関節弛緩性テスト
+    st.subheader("🧬 関節弛緩性テスト")
+    st.caption("東大式全身関節弛緩性テスト（7点満点）")
 
-balance_evaluation_enabled = joint in LOWER_LIMB_BALANCE_JOINTS
-tug_seconds = None
-tug_condition = ""
-single_leg_stance_right = None
-single_leg_stance_left = None
-sebt_right_limb_length = None
-sebt_right_anterior = None
-sebt_right_posteromedial = None
-sebt_right_posterolateral = None
-sebt_left_limb_length = None
-sebt_left_anterior = None
-sebt_left_posteromedial = None
-sebt_left_posterolateral = None
+    laxity_area, _ = st.columns([3, 2], gap="small")
+    with laxity_area:
+        st.markdown("#### 左右評価項目")
+        st.caption("該当する側にチェックしてください。片側につき0.5点です。")
+        description_header, right_header, left_header = st.columns([5, 1, 1], gap="small")
+        with description_header:
+            st.markdown("**判定基準**")
+        with right_header:
+            st.markdown("**右**")
+        with left_header:
+            st.markdown("**左**")
 
-st.divider()
+        laxity_bilateral_results = {}
+        for item, criterion in LAXITY_BILATERAL_TESTS.items():
+            item_key = LAXITY_BILATERAL_KEYS[item]
+            description_column, right_column, left_column = st.columns([5, 1, 1], gap="small")
+            with description_column:
+                st.markdown(f"**{item}**：{criterion}")
+            with right_column:
+                right_positive = st.checkbox(
+                    f"{item} 右：該当する",
+                    key=f"laxity_bilateral_{item_key}_right",
+                    label_visibility="collapsed",
+                )
+            with left_column:
+                left_positive = st.checkbox(
+                    f"{item} 左：該当する",
+                    key=f"laxity_bilateral_{item_key}_left",
+                    label_visibility="collapsed",
+                )
+            laxity_bilateral_results[item] = {"右": right_positive, "左": left_positive}
 
-if balance_evaluation_enabled:
-    st.subheader("⚖️ バランス評価")
-    with st.expander("TUG・片脚立位・SEBTを入力", expanded=True):
-        st.markdown("#### TUG（Timed Up and Go Test）")
-        tug_input_column, tug_condition_column = st.columns([1, 2], gap="small")
-        with tug_input_column:
-            tug_seconds = st.number_input(
-                "TUG（秒）",
-                min_value=0.0,
-                max_value=180.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_tug_seconds",
-                help=f"参考カットオフ：{TUG_REFERENCE_CUTOFF_SECONDS:.1f}秒",
-            )
-        with tug_condition_column:
-            tug_condition = st.text_input(
-                "歩行補助具・介助条件（任意）",
-                placeholder="例：T字杖使用、見守り",
-                key="balance_tug_condition",
-            )
-        st.caption(
-            "参考値は主に地域在住高齢者の転倒リスク評価で用いられる値です。"
-            "年齢、疾患、術後時期、補助具や介助条件を含めて総合的に判断してください。"
-        )
+        st.markdown("#### 単独評価項目")
+        st.caption("脊柱と股関節は、それぞれ陽性で1点です。")
+        laxity_single_results = {}
+        for item, criterion in LAXITY_SINGLE_TESTS.items():
+            item_key = LAXITY_SINGLE_KEYS[item]
+            description_column, check_column = st.columns([5, 2], gap="small")
+            with description_column:
+                st.markdown(f"**{item}**：{criterion}")
+            with check_column:
+                laxity_single_results[item] = st.checkbox(
+                    "該当する",
+                    key=f"laxity_single_{item_key}",
+                )
 
-        st.markdown("#### 片脚立位時間（開眼）")
-        single_right_column, single_left_column, _ = st.columns([1, 1, 2], gap="small")
-        with single_right_column:
-            single_leg_stance_right = st.number_input(
-                "片脚立位時間 右（秒）",
-                min_value=0.0,
-                max_value=60.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_single_leg_right",
-            )
-        with single_left_column:
-            single_leg_stance_left = st.number_input(
-                "片脚立位時間 左（秒）",
-                min_value=0.0,
-                max_value=60.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_single_leg_left",
-            )
-        st.caption(
-            "片脚立位時間は年齢や測定条件の影響を受けます。"
-            f"{SINGLE_LEG_STANCE_REFERENCE_SECONDS:g}秒は高齢者の静的バランスを確認するための参考値であり、"
-            "単独で正常・異常を判定しないでください。"
-        )
+    laxity_score = calculate_laxity_score(laxity_bilateral_results, laxity_single_results)
+    laxity_positive_items = []
+    for item, side_results in laxity_bilateral_results.items():
+        positive_sides = [side_name for side_name, is_positive in side_results.items() if is_positive]
+        if len(positive_sides) == 2:
+            laxity_positive_items.append(f"{item}両側")
+        elif positive_sides:
+            laxity_positive_items.append(f"{item}{positive_sides[0]}")
+    for item, is_positive in laxity_single_results.items():
+        if is_positive:
+            laxity_positive_items.append(item)
 
-        st.markdown("#### SEBT（3方向版）")
-        sebt_right_column, sebt_left_column = st.columns(2, gap="small")
-        with sebt_right_column:
-            st.markdown("**右支持脚**")
-            sebt_right_limb_length = st.number_input(
-                "右下肢長（cm）",
-                min_value=0.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_sebt_right_limb_length",
-            )
-            sebt_right_anterior = st.number_input(
-                "右支持 前方最大到達距離（cm）",
-                min_value=0.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_sebt_right_anterior",
-            )
-            sebt_right_posteromedial = st.number_input(
-                "右支持 後内側最大到達距離（cm）",
-                min_value=0.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_sebt_right_posteromedial",
-            )
-            sebt_right_posterolateral = st.number_input(
-                "右支持 後外側最大到達距離（cm）",
-                min_value=0.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_sebt_right_posterolateral",
-            )
-        with sebt_left_column:
-            st.markdown("**左支持脚**")
-            sebt_left_limb_length = st.number_input(
-                "左下肢長（cm）",
-                min_value=0.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_sebt_left_limb_length",
-            )
-            sebt_left_anterior = st.number_input(
-                "左支持 前方最大到達距離（cm）",
-                min_value=0.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_sebt_left_anterior",
-            )
-            sebt_left_posteromedial = st.number_input(
-                "左支持 後内側最大到達距離（cm）",
-                min_value=0.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_sebt_left_posteromedial",
-            )
-            sebt_left_posterolateral = st.number_input(
-                "左支持 後外側最大到達距離（cm）",
-                min_value=0.0,
-                value=None,
-                step=0.1,
-                format="%.1f",
-                placeholder="未測定",
-                key="balance_sebt_left_posterolateral",
-            )
-        st.caption(
-            f"Composite score {SEBT_COMPOSITE_REFERENCE_PERCENT:g}%および"
-            f"前方到達左右差{SEBT_ANTERIOR_ASYMMETRY_REFERENCE_CM:g}cmは、"
-            "主にスポーツ選手の下肢傷害リスク研究で用いられる参考値です。"
-            "一般整形外科患者、高齢者、術後患者へ一律に適用せず、"
-            "年齢・疾患・競技特性を含めて解釈してください。"
-        )
+    st.metric("関節弛緩性スコア", f"{laxity_score:.1f} / {LAXITY_MAX_SCORE:.1f}")
+    st.divider()
 
-sebt_right_composite = calculate_sebt_composite_score(
-    sebt_right_anterior,
-    sebt_right_posteromedial,
-    sebt_right_posterolateral,
-    sebt_right_limb_length,
-)
-sebt_left_composite = calculate_sebt_composite_score(
-    sebt_left_anterior,
-    sebt_left_posteromedial,
-    sebt_left_posterolateral,
-    sebt_left_limb_length,
-)
-sebt_anterior_asymmetry = calculate_sebt_anterior_asymmetry(
-    sebt_right_anterior,
-    sebt_left_anterior,
-)
-balance_preview_lines = build_balance_assessment_lines(
-    tug_seconds=tug_seconds,
-    tug_condition=tug_condition,
-    single_leg_right=single_leg_stance_right,
-    single_leg_left=single_leg_stance_left,
-    sebt_right_composite=sebt_right_composite,
-    sebt_left_composite=sebt_left_composite,
-    sebt_anterior_asymmetry=sebt_anterior_asymmetry,
-)
-balance_prompt_lines = build_balance_assessment_lines(
-    tug_seconds=tug_seconds,
-    tug_condition=tug_condition,
-    single_leg_right=single_leg_stance_right,
-    single_leg_left=single_leg_stance_left,
-    sebt_right_composite=sebt_right_composite,
-    sebt_left_composite=sebt_left_composite,
-    sebt_anterior_asymmetry=sebt_anterior_asymmetry,
-    include_references=True,
-)
-balance_measured = bool(balance_preview_lines)
+    # 筋柔軟性テスト
+    thomas_r = thomas_l = ely_r = ely_l = k_ext_r = k_ext_l = False
+    slr_ang_r = slr_ang_l = ffd_val = None
 
-if balance_evaluation_enabled:
-    if balance_prompt_lines:
-        st.markdown("**参考判定**")
-        for balance_line in balance_prompt_lines:
-            st.write(f"・{balance_line}")
+    if joint == "腰部":
+        st.subheader("🧘 筋柔軟性テスト")
+        c_ffd, _ = st.columns([1, 3])
+        with c_ffd:
+            ffd_val = st.number_input("FFD (cm)", value=None, step=0.1, format="%.1f", placeholder="0.0", key="ffd_val", help=FLEXIBILITY_TEST_HELP["FFD"])
+    
+        col_flex_r, col_flex_l, _ = st.columns([1, 1, 1])
+        with col_flex_r:
+            st.write("『右』")
+            thomas_r = st.checkbox("Thomasテスト (右)", key="thomas_r", help=FLEXIBILITY_TEST_HELP["Thomasテスト"])
+            ely_r = st.checkbox("Elyテスト (右)", key="ely_r", help=FLEXIBILITY_TEST_HELP["Elyテスト"])
+            k_ext_r = st.checkbox("90-90膝伸展テスト (右)", key="k_ext_r", help=FLEXIBILITY_TEST_HELP["90-90膝伸展テスト"])
+            slr_ang_r = st.number_input("SLR角度 (右)", value=None, step=1, format="%d", placeholder="70", key="slr_ang_r", help=FLEXIBILITY_TEST_HELP["SLR"])
+        with col_flex_l:
+            st.write("『左』")
+            thomas_l = st.checkbox("Thomasテスト (左)", key="thomas_l", help=FLEXIBILITY_TEST_HELP["Thomasテスト"])
+            ely_l = st.checkbox("Elyテスト (左)", key="ely_l", help=FLEXIBILITY_TEST_HELP["Elyテスト"])
+            k_ext_l = st.checkbox("90-90膝伸展テスト (左)", key="k_ext_l", help=FLEXIBILITY_TEST_HELP["90-90膝伸展テスト"])
+            slr_ang_l = st.number_input("SLR角度 (左)", value=None, step=1, format="%d", placeholder="70", key="slr_ang_l", help=FLEXIBILITY_TEST_HELP["SLR"])
+        st.divider()
+
+    st.info("入力できたら、上の「② 筋力・バランス」タブへ進んでください。")
+
+with tab_strength:
+    # MMT入力
+    st.subheader("💪 徒手筋力テスト (MMT)")
+    st.caption(
+        "括弧内の髄節は主な神経根レベルの目安です。各筋は複数の神経根から支配を受けるため、"
+        "感覚・反射・症状分布などを含めて総合的に判断してください。"
+    )
+    mmt_opts = ["0", "1", "2", "3-", "3", "3+", "4", "5"]
+    for item in JOINT_CONFIG[joint]["mmt"]:
+        mmt_display_name = format_mmt_display_name(item)
+        is_median_item = (joint == "腰部" and item in ["体幹屈筋群", "体幹伸筋群", "腹斜筋群"]) or (joint == "頸部" and item == "頚部伸筋群")
+    
+        if is_median_item:
+            c1, _ = st.columns([1, 3])
+            with c1:
+                mmt_results["正中"][item] = st.selectbox(mmt_display_name, mmt_opts, index=None, key=f"mc_{item}")
+        elif side == "両側":
+            c1, c2, _ = st.columns([1, 1, 2])
+            with c1: mmt_results["右"][item] = st.selectbox(f"【右】{mmt_display_name}", mmt_opts, index=None, key=f"mr_{item}")
+            with c2: mmt_results["左"][item] = st.selectbox(f"【左】{mmt_display_name}", mmt_opts, index=None, key=f"ml_{item}")
+
+    grip_strength_r = grip_strength_l = None
+    if joint in GRIP_STRENGTH_JOINTS:
+        st.markdown("#### 握力")
+        grip_right_column, grip_left_column, _ = st.columns([1, 1, 2])
+        with grip_right_column:
+            grip_strength_r = st.number_input(
+                "右握力 (kg)",
+                min_value=0.0,
+                value=None,
+                step=0.1,
+                format="%.1f",
+                placeholder="未測定",
+                key="grip_strength_r",
+            )
+        with grip_left_column:
+            grip_strength_l = st.number_input(
+                "左握力 (kg)",
+                min_value=0.0,
+                value=None,
+                step=0.1,
+                format="%.1f",
+                placeholder="未測定",
+                key="grip_strength_l",
+            )
+
+    grip_strength_items = format_grip_strength_items(
+        grip_strength_r,
+        grip_strength_l,
+    )
+
+    balance_evaluation_enabled = joint in LOWER_LIMB_BALANCE_JOINTS
+    tug_seconds = None
+    tug_condition = ""
+    single_leg_stance_right = None
+    single_leg_stance_left = None
+    sebt_right_limb_length = None
+    sebt_right_anterior = None
+    sebt_right_posteromedial = None
+    sebt_right_posterolateral = None
+    sebt_left_limb_length = None
+    sebt_left_anterior = None
+    sebt_left_posteromedial = None
+    sebt_left_posterolateral = None
+
+    st.divider()
+
+    if balance_evaluation_enabled:
+        st.subheader("⚖️ バランス評価")
+        with st.expander("TUG・片脚立位・SEBTを入力", expanded=True):
+            st.markdown("#### TUG（Timed Up and Go Test）")
+            tug_input_column, tug_condition_column = st.columns([1, 2], gap="small")
+            with tug_input_column:
+                tug_seconds = st.number_input(
+                    "TUG（秒）",
+                    min_value=0.0,
+                    max_value=180.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_tug_seconds",
+                    help=f"参考カットオフ：{TUG_REFERENCE_CUTOFF_SECONDS:.1f}秒",
+                )
+            with tug_condition_column:
+                tug_condition = st.text_input(
+                    "歩行補助具・介助条件（任意）",
+                    placeholder="例：T字杖使用、見守り",
+                    key="balance_tug_condition",
+                )
+            st.caption(
+                "参考値は主に地域在住高齢者の転倒リスク評価で用いられる値です。"
+                "年齢、疾患、術後時期、補助具や介助条件を含めて総合的に判断してください。"
+            )
+
+            st.markdown("#### 片脚立位時間（開眼）")
+            single_right_column, single_left_column, _ = st.columns([1, 1, 2], gap="small")
+            with single_right_column:
+                single_leg_stance_right = st.number_input(
+                    "片脚立位時間 右（秒）",
+                    min_value=0.0,
+                    max_value=60.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_single_leg_right",
+                )
+            with single_left_column:
+                single_leg_stance_left = st.number_input(
+                    "片脚立位時間 左（秒）",
+                    min_value=0.0,
+                    max_value=60.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_single_leg_left",
+                )
+            st.caption(
+                "片脚立位時間は年齢や測定条件の影響を受けます。"
+                f"{SINGLE_LEG_STANCE_REFERENCE_SECONDS:g}秒は高齢者の静的バランスを確認するための参考値であり、"
+                "単独で正常・異常を判定しないでください。"
+            )
+
+            st.markdown("#### SEBT（3方向版）")
+            sebt_right_column, sebt_left_column = st.columns(2, gap="small")
+            with sebt_right_column:
+                st.markdown("**右支持脚**")
+                sebt_right_limb_length = st.number_input(
+                    "右下肢長（cm）",
+                    min_value=0.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_sebt_right_limb_length",
+                )
+                sebt_right_anterior = st.number_input(
+                    "右支持 前方最大到達距離（cm）",
+                    min_value=0.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_sebt_right_anterior",
+                )
+                sebt_right_posteromedial = st.number_input(
+                    "右支持 後内側最大到達距離（cm）",
+                    min_value=0.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_sebt_right_posteromedial",
+                )
+                sebt_right_posterolateral = st.number_input(
+                    "右支持 後外側最大到達距離（cm）",
+                    min_value=0.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_sebt_right_posterolateral",
+                )
+            with sebt_left_column:
+                st.markdown("**左支持脚**")
+                sebt_left_limb_length = st.number_input(
+                    "左下肢長（cm）",
+                    min_value=0.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_sebt_left_limb_length",
+                )
+                sebt_left_anterior = st.number_input(
+                    "左支持 前方最大到達距離（cm）",
+                    min_value=0.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_sebt_left_anterior",
+                )
+                sebt_left_posteromedial = st.number_input(
+                    "左支持 後内側最大到達距離（cm）",
+                    min_value=0.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_sebt_left_posteromedial",
+                )
+                sebt_left_posterolateral = st.number_input(
+                    "左支持 後外側最大到達距離（cm）",
+                    min_value=0.0,
+                    value=None,
+                    step=0.1,
+                    format="%.1f",
+                    placeholder="未測定",
+                    key="balance_sebt_left_posterolateral",
+                )
+            st.caption(
+                f"Composite score {SEBT_COMPOSITE_REFERENCE_PERCENT:g}%および"
+                f"前方到達左右差{SEBT_ANTERIOR_ASYMMETRY_REFERENCE_CM:g}cmは、"
+                "主にスポーツ選手の下肢傷害リスク研究で用いられる参考値です。"
+                "一般整形外科患者、高齢者、術後患者へ一律に適用せず、"
+                "年齢・疾患・競技特性を含めて解釈してください。"
+            )
+
+    sebt_right_composite = calculate_sebt_composite_score(
+        sebt_right_anterior,
+        sebt_right_posteromedial,
+        sebt_right_posterolateral,
+        sebt_right_limb_length,
+    )
+    sebt_left_composite = calculate_sebt_composite_score(
+        sebt_left_anterior,
+        sebt_left_posteromedial,
+        sebt_left_posterolateral,
+        sebt_left_limb_length,
+    )
+    sebt_anterior_asymmetry = calculate_sebt_anterior_asymmetry(
+        sebt_right_anterior,
+        sebt_left_anterior,
+    )
+    balance_preview_lines = build_balance_assessment_lines(
+        tug_seconds=tug_seconds,
+        tug_condition=tug_condition,
+        single_leg_right=single_leg_stance_right,
+        single_leg_left=single_leg_stance_left,
+        sebt_right_composite=sebt_right_composite,
+        sebt_left_composite=sebt_left_composite,
+        sebt_anterior_asymmetry=sebt_anterior_asymmetry,
+    )
+    balance_prompt_lines = build_balance_assessment_lines(
+        tug_seconds=tug_seconds,
+        tug_condition=tug_condition,
+        single_leg_right=single_leg_stance_right,
+        single_leg_left=single_leg_stance_left,
+        sebt_right_composite=sebt_right_composite,
+        sebt_left_composite=sebt_left_composite,
+        sebt_anterior_asymmetry=sebt_anterior_asymmetry,
+        include_references=True,
+    )
+    balance_measured = bool(balance_preview_lines)
+
+    if balance_evaluation_enabled:
+        if balance_prompt_lines:
+            st.markdown("**参考判定**")
+            for balance_line in balance_prompt_lines:
+                st.write(f"・{balance_line}")
+        else:
+            st.caption("全項目未測定です。")
+        st.divider()
+
+    st.info("入力できたら、上の「③ 感覚・テスト」タブへ進んでください。")
+
+with tab_tests:
+    # --- 感覚検査 ---
+    if "sensory" in JOINT_CONFIG[joint] and JOINT_CONFIG[joint]["sensory"]:
+        st.subheader("🪡 感覚検査（表在感覚異常など）")
+        if joint == "頸部":
+            with st.expander("📖 頸部のデルマトーム（知覚領域）を開く"):
+                try:
+                    st.image("dermatome1.jpg", width=400)
+                except Exception:
+                    st.warning("デルマトーム画像を読み込めませんでした。")
+        elif joint == "腰部":
+            with st.expander("📖 腰部のデルマトーム（知覚領域）を開く"):
+                try:
+                    st.image("dermatome2.jpg", width=400)
+                except Exception:
+                    st.warning("デルマトーム画像を読み込めませんでした。")
+        st.caption("感覚異常がある領域にチェックを入れてください。")
+        sensory_sides = ["右", "左"] if side == "両側" else ["正中"]
+        for s in sensory_sides:
+            prefix = f"【{s}】" if side == "両側" else ""
+            c_sens = st.columns(4)
+            for i, sens in enumerate(JOINT_CONFIG[joint]["sensory"]):
+                with c_sens[i % 4]:
+                    sensory_results[s][sens] = st.checkbox(f"{prefix}{sens}", key=f"sens_{s}_{sens}")
+        st.divider()
+
+    # --- スペシャルテスト ---
+    st.subheader("🧪 スペシャルテスト")
+    if side == "両側" and joint != "頸部":
+        c_sp_r, c_sp_l = st.columns(2)
+        with c_sp_r:
+            st.write("『右』")
+            for test in JOINT_CONFIG[joint]["special"]:
+                help_text = SPECIAL_TEST_HELP.get(test, "")
+                special_results["右"][test] = st.checkbox(f"【右】{test}", key=f"sp_右_{test}", help=help_text)
+        with c_sp_l:
+            st.write("『左』")
+            for test in JOINT_CONFIG[joint]["special"]:
+                help_text = SPECIAL_TEST_HELP.get(test, "")
+                special_results["左"][test] = st.checkbox(f"【左】{test}", key=f"sp_左_{test}", help=help_text)
     else:
-        st.caption("全項目未測定です。")
+        c_sp = st.columns(3)
+        for i, test in enumerate(JOINT_CONFIG[joint]["special"]):
+            with c_sp[i % 3]:
+                help_text = SPECIAL_TEST_HELP.get(test, "")
+                special_results["正中"][test] = st.checkbox(f"{test}", key=f"sp_正中_{test}", help=help_text)
+    st.divider()
+    st.info("入力できたら、上の「④ 動作・ADL・情報」タブへ進んでください。")
+
+with tab_adl:
+    # --- 動作観察 ---
+    motion_kito = False
+    m_slr_pronation_r = m_slr_post_r = m_slr_toe_r = m_slr_arch_r = False
+    m_slr_pronation_l = m_slr_post_l = m_slr_toe_l = m_slr_arch_l = False
+    motion_walking = ""
+    if joint in ["腰部", "股関節", "膝関節", "足関節"]:
+        st.subheader("👀 動作観察 (立ち上がり・片脚立位・歩行)")
+        c_m1, c_m2, c_m3 = st.columns(3)
+        with c_m1:
+            st.write("『立ち上がり』")
+            motion_kito = st.checkbox("Knee-in Toe-out (KITO)")
+        with c_m2:
+            st.write("『片脚立位・右』")
+            m_slr_pronation_r = st.checkbox("足部回内", key="m_slr_pronation_r")
+            m_slr_post_r = st.checkbox("後方重心", key="m_slr_post_r")
+            m_slr_toe_r = st.checkbox("足趾への荷重不足", key="m_slr_toe_r")
+            m_slr_arch_r = st.checkbox("内側アーチの低下", key="m_slr_arch_r")
+        with c_m3:
+            st.write("『片脚立位・左』")
+            m_slr_pronation_l = st.checkbox("足部回内", key="m_slr_pronation_l")
+            m_slr_post_l = st.checkbox("後方重心", key="m_slr_post_l")
+            m_slr_toe_l = st.checkbox("足趾への荷重不足", key="m_slr_toe_l")
+            m_slr_arch_l = st.checkbox("内側アーチの低下", key="m_slr_arch_l")
+        motion_walking = st.text_area("『歩行』に関する観察・特記事項", height=80, placeholder="例：歩行時に股関節伸展代償としての腰椎前弯増強が見られる。")
+        st.divider()
+
+    # --- ADL評価・観察項目 ---
+    st.subheader("🚶 ADL評価・観察項目")
+    if side == "両側" and joint not in ["腰部", "頸部"]:
+        c_ch_r, c_ch_l = st.columns(2)
+        with c_ch_r:
+            st.write("『右』")
+            for chk in JOINT_CONFIG[joint]["check"]:
+                check_results["右"][chk] = st.checkbox(f"【右】{chk}", key=f"ch_右_{chk}")
+        with c_ch_l:
+            st.write("『左』")
+            for chk in JOINT_CONFIG[joint]["check"]:
+                check_results["左"][chk] = st.checkbox(f"【左】{chk}", key=f"ch_左_{chk}")
+    else:
+        c_ch = st.columns(3)
+        for i, chk in enumerate(JOINT_CONFIG[joint]["check"]):
+            with c_ch[i % 3]:
+                check_results["正中"][chk] = st.checkbox(f"{chk}", key=f"ch_正中_{chk}")
+    adl_notes = st.text_area("ADLに関する特記事項（その他の詳細など）", height=80)
+
     st.divider()
 
-# --- 感覚検査 ---
-if "sensory" in JOINT_CONFIG[joint] and JOINT_CONFIG[joint]["sensory"]:
-    st.subheader("🪡 感覚検査（表在感覚異常など）")
-    if joint == "頸部":
-        with st.expander("📖 頸部のデルマトーム（知覚領域）を開く"):
-            try:
-                st.image("dermatome1.jpg", width=400)
-            except Exception:
-                st.warning("デルマトーム画像を読み込めませんでした。")
-    elif joint == "腰部":
-        with st.expander("📖 腰部のデルマトーム（知覚領域）を開く"):
-            try:
-                st.image("dermatome2.jpg", width=400)
-            except Exception:
-                st.warning("デルマトーム画像を読み込めませんでした。")
-    st.caption("感覚異常がある領域にチェックを入れてください。")
-    sensory_sides = ["右", "左"] if side == "両側" else ["正中"]
-    for s in sensory_sides:
-        prefix = f"【{s}】" if side == "両側" else ""
-        c_sens = st.columns(4)
-        for i, sens in enumerate(JOINT_CONFIG[joint]["sensory"]):
-            with c_sens[i % 4]:
-                sensory_results[s][sens] = st.checkbox(f"{prefix}{sens}", key=f"sens_{s}_{sens}")
+    # 他部門からの情報
+    st.subheader("🏥 他部門からの情報")
+    other_dept_info = st.text_area("医師や看護師など他部門からの共有事項", height=80, placeholder="例：医師より、右下肢の荷重は1/2PWBの指示あり。看護師より、夜間に不眠の訴えあり。")
+
     st.divider()
 
-# --- スペシャルテスト ---
-st.subheader("🧪 スペシャルテスト")
-if side == "両側" and joint != "頸部":
-    c_sp_r, c_sp_l = st.columns(2)
-    with c_sp_r:
-        st.write("『右』")
-        for test in JOINT_CONFIG[joint]["special"]:
-            help_text = SPECIAL_TEST_HELP.get(test, "")
-            special_results["右"][test] = st.checkbox(f"【右】{test}", key=f"sp_右_{test}", help=help_text)
-    with c_sp_l:
-        st.write("『左』")
-        for test in JOINT_CONFIG[joint]["special"]:
-            help_text = SPECIAL_TEST_HELP.get(test, "")
-            special_results["左"][test] = st.checkbox(f"【左】{test}", key=f"sp_左_{test}", help=help_text)
-else:
-    c_sp = st.columns(3)
-    for i, test in enumerate(JOINT_CONFIG[joint]["special"]):
-        with c_sp[i % 3]:
-            help_text = SPECIAL_TEST_HELP.get(test, "")
-            special_results["正中"][test] = st.checkbox(f"{test}", key=f"sp_正中_{test}", help=help_text)
-st.divider()
+    # 補足評価・PT推論
+    st.subheader("🧠 補足評価・PT推論")
+    pt_observation = st.text_area(
+        "項目にない評価結果・PTの臨床推論",
+        height=120,
+        key="pt_observation",
+        help=(
+            "既存の項目にない評価結果、患者申告、姿勢・動作・歩行所見、臨床推論などを"
+            "入力してください。客観所見は該当する評価項目へ統合し、臨床推論は"
+            "理学療法評価へ反映します。"
+        ),
+    )
+    normalized_pt_observation = normalize_pt_free_text(pt_observation)
 
-# --- 動作観察 ---
-motion_kito = False
-m_slr_pronation_r = m_slr_post_r = m_slr_toe_r = m_slr_arch_r = False
-m_slr_pronation_l = m_slr_post_l = m_slr_toe_l = m_slr_arch_l = False
-motion_walking = ""
-if joint in ["腰部", "股関節", "膝関節", "足関節"]:
-    st.subheader("👀 動作観察 (立ち上がり・片脚立位・歩行)")
-    c_m1, c_m2, c_m3 = st.columns(3)
-    with c_m1:
-        st.write("『立ち上がり』")
-        motion_kito = st.checkbox("Knee-in Toe-out (KITO)")
-    with c_m2:
-        st.write("『片脚立位・右』")
-        m_slr_pronation_r = st.checkbox("足部回内", key="m_slr_pronation_r")
-        m_slr_post_r = st.checkbox("後方重心", key="m_slr_post_r")
-        m_slr_toe_r = st.checkbox("足趾への荷重不足", key="m_slr_toe_r")
-        m_slr_arch_r = st.checkbox("内側アーチの低下", key="m_slr_arch_r")
-    with c_m3:
-        st.write("『片脚立位・左』")
-        m_slr_pronation_l = st.checkbox("足部回内", key="m_slr_pronation_l")
-        m_slr_post_l = st.checkbox("後方重心", key="m_slr_post_l")
-        m_slr_toe_l = st.checkbox("足趾への荷重不足", key="m_slr_toe_l")
-        m_slr_arch_l = st.checkbox("内側アーチの低下", key="m_slr_arch_l")
-    motion_walking = st.text_area("『歩行』に関する観察・特記事項", height=80, placeholder="例：歩行時に股関節伸展代償としての腰椎前弯増強が見られる。")
     st.divider()
+    st.info("入力できたら、上の「⑤ 確認・生成」タブで内容を確認して生成してください。")
 
-# --- ADL評価・観察項目 ---
-st.subheader("🚶 ADL評価・観察項目")
-if side == "両側" and joint not in ["腰部", "頸部"]:
-    c_ch_r, c_ch_l = st.columns(2)
-    with c_ch_r:
-        st.write("『右』")
-        for chk in JOINT_CONFIG[joint]["check"]:
-            check_results["右"][chk] = st.checkbox(f"【右】{chk}", key=f"ch_右_{chk}")
-    with c_ch_l:
-        st.write("『左』")
-        for chk in JOINT_CONFIG[joint]["check"]:
-            check_results["左"][chk] = st.checkbox(f"【左】{chk}", key=f"ch_左_{chk}")
-else:
-    c_ch = st.columns(3)
-    for i, chk in enumerate(JOINT_CONFIG[joint]["check"]):
-        with c_ch[i % 3]:
-            check_results["正中"][chk] = st.checkbox(f"{chk}", key=f"ch_正中_{chk}")
-adl_notes = st.text_area("ADLに関する特記事項（その他の詳細など）", height=80)
-
-st.divider()
-
-# 他部門からの情報
-st.subheader("🏥 他部門からの情報")
-other_dept_info = st.text_area("医師や看護師など他部門からの共有事項", height=80, placeholder="例：医師より、右下肢の荷重は1/2PWBの指示あり。看護師より、夜間に不眠の訴えあり。")
-
-st.divider()
-
-# 補足評価・PT推論
-st.subheader("🧠 補足評価・PT推論")
-pt_observation = st.text_area(
-    "項目にない評価結果・PTの臨床推論",
-    height=120,
-    key="pt_observation",
-    help=(
-        "既存の項目にない評価結果、患者申告、姿勢・動作・歩行所見、臨床推論などを"
-        "入力してください。客観所見は該当する評価項目へ統合し、臨床推論は"
-        "理学療法評価へ反映します。"
-    ),
-)
-normalized_pt_observation = normalize_pt_free_text(pt_observation)
-
-st.divider()
 
 # Geminiへ送るROM・MMT（プレビューと送信内容で同じリストを使う）
 CONTRALATERAL_SIDE = {"右": "左", "左": "右"}
@@ -1054,9 +1094,10 @@ pt_free_text_preview = (
     summarize_free_text(pt_observation) if normalized_pt_observation else "入力なし"
 )
 
-with st.expander("📋 Geminiへ送信する内容の要約を確認", expanded=True):
-    st.markdown(
-        f"""
+with tab_generate:
+    with st.expander("📋 Geminiへ送信する内容の要約を確認", expanded=True):
+        st.markdown(
+            f"""
 - **病名 / 評価部位**: {diagnosis} / {joint}
 - **疼痛**: 安静時{nrs_rest}、夜間時{nrs_night}、動作時{nrs_move}、特記：{summarize_free_text(pain_notes)}
 - **ROM（参考値から5°以上の差、または疼痛・End-Feel・左右差あり）**: {summarize_items(preview_rom_items)}
@@ -1069,152 +1110,152 @@ with st.expander("📋 Geminiへ送信する内容の要約を確認", expanded=
 - **PT自由記載**: {pt_free_text_preview}
 - **計画書更新用カルテ内容**: {summarize_free_text(patient_change)}
 """
-    )
-
-privacy_scan_fields = {
-    "病名": diagnosis,
-    "疼痛の特記事項": pain_notes,
-    "歩行の特記事項": motion_walking,
-    "TUGの歩行補助具・介助条件": tug_condition,
-    "ADLの特記事項": adl_notes,
-    "他部門からの情報": other_dept_info,
-    "PT自由記載": pt_observation,
-    "計画書更新用カルテ内容": patient_change,
-}
-privacy_findings = detect_potential_personal_information(privacy_scan_fields)
-privacy_findings_reviewed = False
-if privacy_findings:
-    st.warning(
-        "個人情報の可能性がある文字列を検知しました。内容を確認してください。\n\n"
-        f"検知箇所: {', '.join(privacy_findings)}\n\n"
-        "個人情報であれば削除してください。ROM表記（例：0-90-120）などの誤検知の場合は、"
-        "下の確認にチェックを入れると送信できます。"
-    )
-    # 対象欄の文章が変わるたびにキーが変わり、確認チェックが外れる
-    privacy_findings_reviewed = st.checkbox(
-        "検知箇所を確認し、個人情報ではない（誤検知である）ことを確認しました",
-        key=f"privacy_findings_reviewed_{build_privacy_review_key(privacy_scan_fields)}",
-    )
-
-# Gemini送信前の個人情報確認
-privacy_confirmed = st.checkbox(
-    "Geminiへ送信する内容に、患者氏名・住所・電話番号・生年月日などの"
-    "個人情報が含まれていないことを確認しました"
-)
-
-translation_language_label = st.selectbox(
-    "計画書の翻訳言語",
-    list(PLAN_TRANSLATION_LANGUAGES.keys()),
-    index=0,
-    help="日本語で生成した計画書部分だけを、選択した言語へ追加翻訳します。",
-)
-target_translation_language = PLAN_TRANSLATION_LANGUAGES[translation_language_label]
-
-# 実行ボタン
-if st.button("🚀 生成開始", use_container_width=True):
-    # 新しい生成を始めたら、前回の結果を残さない
-    st.session_state.pop(GENERATION_RESULT_STATE_KEY, None)
-    if not diagnosis.strip():
-        st.error("病名が未入力です。サイドバーの「病名を入力（必須）」に入力してください。")
-    elif privacy_findings and not privacy_findings_reviewed:
-        st.warning(
-            "個人情報の可能性がある文字列を検知しました。内容を確認し、"
-            "個人情報であれば削除してください。誤検知の場合は確認のチェックを入れてください。"
         )
-    elif not privacy_confirmed:
+
+    privacy_scan_fields = {
+        "病名": diagnosis,
+        "疼痛の特記事項": pain_notes,
+        "歩行の特記事項": motion_walking,
+        "TUGの歩行補助具・介助条件": tug_condition,
+        "ADLの特記事項": adl_notes,
+        "他部門からの情報": other_dept_info,
+        "PT自由記載": pt_observation,
+        "計画書更新用カルテ内容": patient_change,
+    }
+    privacy_findings = detect_potential_personal_information(privacy_scan_fields)
+    privacy_findings_reviewed = False
+    if privacy_findings:
         st.warning(
-            "Geminiへ送信する前に、入力内容に個人情報が含まれていないことを"
-            "確認し、チェックを入れてください。"
+            "個人情報の可能性がある文字列を検知しました。内容を確認してください。\n\n"
+            f"検知箇所: {', '.join(privacy_findings)}\n\n"
+            "個人情報であれば削除してください。ROM表記（例：0-90-120）などの誤検知の場合は、"
+            "下の確認にチェックを入れると送信できます。"
         )
-    elif not gemini_key:
-        st.error("Gemini APIキーが未入力です。サイドバーからAPIキーを入力してください。")
-    else:
-        std_deadline = onset_date + datetime.timedelta(days=149)
-        rehab_deadline = rehab_start_date + datetime.timedelta(days=149)
-        std_deadline_str = std_deadline.strftime("%Y/%m/%d")
-        rehab_deadline_str = rehab_deadline.strftime("%Y/%m/%d")
+        # 対象欄の文章が変わるたびにキーが変わり、確認チェックが外れる
+        privacy_findings_reviewed = st.checkbox(
+            "検知箇所を確認し、個人情報ではない（誤検知である）ことを確認しました",
+            key=f"privacy_findings_reviewed_{build_privacy_review_key(privacy_scan_fields)}",
+        )
 
-        pain_str = f"安静時{nrs_rest}, 夜間時{nrs_night}, 動作時{nrs_move}"
-        if pain_notes: pain_str += f"（特記：{pain_notes}）"
+    # Gemini送信前の個人情報確認
+    privacy_confirmed = st.checkbox(
+        "Geminiへ送信する内容に、患者氏名・住所・電話番号・生年月日などの"
+        "個人情報が含まれていないことを確認しました"
+    )
 
-        rom_list = rom_prompt_items
-        mmt_list = mmt_prompt_items
+    translation_language_label = st.selectbox(
+        "計画書の翻訳言語",
+        list(PLAN_TRANSLATION_LANGUAGES.keys()),
+        index=0,
+        help="日本語で生成した計画書部分だけを、選択した言語へ追加翻訳します。",
+    )
+    target_translation_language = PLAN_TRANSLATION_LANGUAGES[translation_language_label]
 
-        special_pos = [f"{k}" if s == "正中" else f"{k}({s})" for s in sides_to_eval for k, v in special_results[s].items() if v]
-        check_pos = [f"{k}" if s == "正中" else f"{k}({s})" for s in sides_to_eval for k, v in check_results[s].items() if v]
-        sensory_pos = [f"{k}" if s == "正中" else f"{k}({s})" for s in sides_to_eval for k, v in sensory_results[s].items() if v]
-        adl_str = "、".join(check_pos) if check_pos else "特記なし"
-        if adl_notes: adl_str += f" / 特記：{adl_notes}"
+    # 実行ボタン
+    if st.button("🚀 生成開始", type="primary", use_container_width=True):
+        # 新しい生成を始めたら、前回の結果を残さない
+        st.session_state.pop(GENERATION_RESULT_STATE_KEY, None)
+        if not diagnosis.strip():
+            st.error("病名が未入力です。サイドバーの「病名を入力（必須）」に入力してください。")
+        elif privacy_findings and not privacy_findings_reviewed:
+            st.warning(
+                "個人情報の可能性がある文字列を検知しました。内容を確認し、"
+                "個人情報であれば削除してください。誤検知の場合は確認のチェックを入れてください。"
+            )
+        elif not privacy_confirmed:
+            st.warning(
+                "Geminiへ送信する前に、入力内容に個人情報が含まれていないことを"
+                "確認し、チェックを入れてください。"
+            )
+        elif not gemini_key:
+            st.error("Gemini APIキーが未入力です。サイドバーからAPIキーを入力してください。")
+        else:
+            std_deadline = onset_date + datetime.timedelta(days=149)
+            rehab_deadline = rehab_start_date + datetime.timedelta(days=149)
+            std_deadline_str = std_deadline.strftime("%Y/%m/%d")
+            rehab_deadline_str = rehab_deadline.strftime("%Y/%m/%d")
 
-        motion_prompt_line = ""
-        if joint in ["腰部", "股関節", "膝関節", "足関節"]:
-            m_parts = []
-            if motion_kito: m_parts.append("立ち上がり:KITO")
-            slr_issues_r = [txt for cond, txt in zip([m_slr_pronation_r, m_slr_post_r, m_slr_toe_r, m_slr_arch_r], ["足部回内", "後方重心", "足趾荷重不足", "内側アーチ低下"]) if cond]
-            slr_issues_l = [txt for cond, txt in zip([m_slr_pronation_l, m_slr_post_l, m_slr_toe_l, m_slr_arch_l], ["足部回内", "後方重心", "足趾荷重不足", "内側アーチ低下"]) if cond]
-            if slr_issues_r: m_parts.append("片脚立位(右):" + "、".join(slr_issues_r))
-            if slr_issues_l: m_parts.append("片脚立位(左):" + "、".join(slr_issues_l))
-            if motion_walking: m_parts.append(f"歩行:{motion_walking}")
-            if m_parts: motion_prompt_line = f"\n・動作観察：{'、'.join(m_parts)}"
+            pain_str = f"安静時{nrs_rest}, 夜間時{nrs_night}, 動作時{nrs_move}"
+            if pain_notes: pain_str += f"（特記：{pain_notes}）"
 
-        flexibility_str = ""
-        if joint == "腰部":
-            flex_items = []
-            if ffd_val is not None: flex_items.append(f"FFD({ffd_val}cm)")
-            if thomas_r: flex_items.append("Thomasテスト(右陽性)")
-            if thomas_l: flex_items.append("Thomasテスト(左陽性)")
-            if ely_r: flex_items.append("Elyテスト(右陽性)")
-            if ely_l: flex_items.append("Elyテスト(左陽性)")
-            if k_ext_r: flex_items.append("90-90膝伸展テスト(右陽性)")
-            if k_ext_l: flex_items.append("90-90膝伸展テスト(左陽性)")
-            if slr_ang_r is not None: flex_items.append(f"SLR(右{slr_ang_r}°)")
-            if slr_ang_l is not None: flex_items.append(f"SLR(左{slr_ang_l}°)")
-            flexibility_str = "、".join(flex_items) if flex_items else "特記なし"
+            rom_list = rom_prompt_items
+            mmt_list = mmt_prompt_items
 
-        common_data = f"""
+            special_pos = [f"{k}" if s == "正中" else f"{k}({s})" for s in sides_to_eval for k, v in special_results[s].items() if v]
+            check_pos = [f"{k}" if s == "正中" else f"{k}({s})" for s in sides_to_eval for k, v in check_results[s].items() if v]
+            sensory_pos = [f"{k}" if s == "正中" else f"{k}({s})" for s in sides_to_eval for k, v in sensory_results[s].items() if v]
+            adl_str = "、".join(check_pos) if check_pos else "特記なし"
+            if adl_notes: adl_str += f" / 特記：{adl_notes}"
+
+            motion_prompt_line = ""
+            if joint in ["腰部", "股関節", "膝関節", "足関節"]:
+                m_parts = []
+                if motion_kito: m_parts.append("立ち上がり:KITO")
+                slr_issues_r = [txt for cond, txt in zip([m_slr_pronation_r, m_slr_post_r, m_slr_toe_r, m_slr_arch_r], ["足部回内", "後方重心", "足趾荷重不足", "内側アーチ低下"]) if cond]
+                slr_issues_l = [txt for cond, txt in zip([m_slr_pronation_l, m_slr_post_l, m_slr_toe_l, m_slr_arch_l], ["足部回内", "後方重心", "足趾荷重不足", "内側アーチ低下"]) if cond]
+                if slr_issues_r: m_parts.append("片脚立位(右):" + "、".join(slr_issues_r))
+                if slr_issues_l: m_parts.append("片脚立位(左):" + "、".join(slr_issues_l))
+                if motion_walking: m_parts.append(f"歩行:{motion_walking}")
+                if m_parts: motion_prompt_line = f"\n・動作観察：{'、'.join(m_parts)}"
+
+            flexibility_str = ""
+            if joint == "腰部":
+                flex_items = []
+                if ffd_val is not None: flex_items.append(f"FFD({ffd_val}cm)")
+                if thomas_r: flex_items.append("Thomasテスト(右陽性)")
+                if thomas_l: flex_items.append("Thomasテスト(左陽性)")
+                if ely_r: flex_items.append("Elyテスト(右陽性)")
+                if ely_l: flex_items.append("Elyテスト(左陽性)")
+                if k_ext_r: flex_items.append("90-90膝伸展テスト(右陽性)")
+                if k_ext_l: flex_items.append("90-90膝伸展テスト(左陽性)")
+                if slr_ang_r is not None: flex_items.append(f"SLR(右{slr_ang_r}°)")
+                if slr_ang_l is not None: flex_items.append(f"SLR(左{slr_ang_l}°)")
+                flexibility_str = "、".join(flex_items) if flex_items else "特記なし"
+
+            common_data = f"""
 【データ】
 ・病名：{diagnosis} / 部位：{joint}
 ・他部門からの情報：{other_dept_info if other_dept_info else "特記なし"}
 ・疼痛：{pain_str}
 ・ROM（参考値から5°以上の差、疼痛、End-Feel、左右差のいずれかがある測定値）：{"、".join(rom_list) if rom_list else "特記なし"}{motion_prompt_line}
 """
-        if joint == "腰部":
-            common_data += f"・筋柔軟性テスト：{flexibility_str}\n"
+            if joint == "腰部":
+                common_data += f"・筋柔軟性テスト：{flexibility_str}\n"
 
-        common_data += (
-            f"・関節弛緩性テスト：{laxity_prompt_result} / "
-            f"合計{laxity_score:.1f}点（{LAXITY_MAX_SCORE:.1f}点満点）\n"
-        )
-        if grip_strength_items:
-            common_data += f"・握力：{'、'.join(grip_strength_items)}\n"
-        if balance_evaluation_enabled:
-            common_data += "・バランス評価：\n"
-            if balance_prompt_lines:
-                common_data += "\n".join(
-                    f"　{balance_line}" for balance_line in balance_prompt_lines
-                )
-                common_data += "\n"
-            else:
-                common_data += "　未測定\n"
+            common_data += (
+                f"・関節弛緩性テスト：{laxity_prompt_result} / "
+                f"合計{laxity_score:.1f}点（{LAXITY_MAX_SCORE:.1f}点満点）\n"
+            )
+            if grip_strength_items:
+                common_data += f"・握力：{'、'.join(grip_strength_items)}\n"
+            if balance_evaluation_enabled:
+                common_data += "・バランス評価：\n"
+                if balance_prompt_lines:
+                    common_data += "\n".join(
+                        f"　{balance_line}" for balance_line in balance_prompt_lines
+                    )
+                    common_data += "\n"
+                else:
+                    common_data += "　未測定\n"
 
-        common_data += f"""・MMT（測定値）：{"、".join(mmt_list) if mmt_list else "特記なし"}
+            common_data += f"""・MMT（測定値）：{"、".join(mmt_list) if mmt_list else "特記なし"}
 ・感覚異常：{"、".join(sensory_pos) if sensory_pos else "特記なし"}
 ・陽性テスト：{"、".join(special_pos) if special_pos else "特記なし"}
 ・動作/制限(ADL)：{adl_str}
 """
-        if normalized_pt_observation:
-            common_data += (
-                "・PT自由記載（客観所見・患者申告・臨床推論が混在する可能性あり）："
-                f"{normalized_pt_observation}\n"
-            )
-        else:
-            common_data += "・PT自由記載：入力なし\n"
+            if normalized_pt_observation:
+                common_data += (
+                    "・PT自由記載（客観所見・患者申告・臨床推論が混在する可能性あり）："
+                    f"{normalized_pt_observation}\n"
+                )
+            else:
+                common_data += "・PT自由記載：入力なし\n"
 
-        balance_interpretation_instruction = ""
-        balance_initial_output_instruction = ""
-        balance_reevaluation_instruction = ""
-        if balance_evaluation_enabled:
-            balance_interpretation_instruction = """
+            balance_interpretation_instruction = ""
+            balance_initial_output_instruction = ""
+            balance_reevaluation_instruction = ""
+            if balance_evaluation_enabled:
+                balance_interpretation_instruction = """
 【バランス評価の解釈】
 ・測定されているTUG、片脚立位時間、SEBTをバランス機能として評価し、左右差を考慮してください。
 ・TUGは歩行補助具・介助条件も考慮してください。
@@ -1222,11 +1263,11 @@ if st.button("🚀 生成開始", use_container_width=True):
 ・カットオフだけで転倒リスクや傷害リスクを断定しないでください。
 ・未測定項目を異常と判断せず、入力されていない測定値を推測しないでください。
 """
-            balance_initial_output_instruction = "・バランス評価の測定値が1つ以上ある場合は、「バランス評価：」を単独行で表示し、測定された項目だけを次行以降へ全角スペース1つで字下げして記載してください。TUG、片脚立位時間、SEBT Composite score、前方到達左右差を入力どおりに記載し、参考値は断定せず統合的な所見としてください。すべて未測定の場合は「異常なし」と推測して出力せず、バランス評価項目自体を省略してください。"
-            balance_reevaluation_instruction = "・バランス評価の測定値がある場合は、優先的問題点、目標、治療方針の判断材料へ含めてください。ただし、【実施プログラム】には計画書更新用カルテ内容に記載されていないプログラムを追加しないでください。"
+                balance_initial_output_instruction = "・バランス評価の測定値が1つ以上ある場合は、「バランス評価：」を単独行で表示し、測定された項目だけを次行以降へ全角スペース1つで字下げして記載してください。TUG、片脚立位時間、SEBT Composite score、前方到達左右差を入力どおりに記載し、参考値は断定せず統合的な所見としてください。すべて未測定の場合は「異常なし」と推測して出力せず、バランス評価項目自体を省略してください。"
+                balance_reevaluation_instruction = "・バランス評価の測定値がある場合は、優先的問題点、目標、治療方針の判断材料へ含めてください。ただし、【実施プログラム】には計画書更新用カルテ内容に記載されていないプログラムを追加しないでください。"
         
-        if patient_change:
-            prompt = f"""
+            if patient_change:
+                prompt = f"""
 あなたは19年の経験を持つベテラン理学療法士です。以下の評価データと【計画書更新用カルテ内容】をもとに、指定された【条件】を厳格に守って文章を作成してください。
 {common_data}
 【計画書更新用カルテ内容】
@@ -1259,8 +1300,8 @@ if st.button("🚀 生成開始", use_container_width=True):
 ・【参加制限に対する具体的な対応方針】（200文字以内、簡潔な「です・ます調」。適宜改行を入れること。ただし、空行（空白の行）は絶対に作らず、行を詰めて出力すること）
 ・【機能障害に対する具体的な対応方針】（200文字以内、簡潔な「です・ます調」。適宜改行を入れること。ただし、空行（空白の行）は絶対に作らず、行を詰めて出力すること）
 """
-        else:
-            prompt = f"""
+            else:
+                prompt = f"""
 あなたは19年の経験を持つベテラン理学療法士です。以下のデータを元に電子カルテと計画書を作成してください。
 {common_data}
 【条件】
@@ -1300,162 +1341,162 @@ if st.button("🚀 生成開始", use_container_width=True):
 ・【参加制限に対する具体的な対応方針】（200文字以内、簡潔な「です・ます調」。適宜改行を入れること。ただし、空行（空白の行）は絶対に作らず、行を詰めて出力すること）
 ・【機能障害に対する具体的な対応方針】（200文字以内、簡潔な「です・ます調」。適宜改行を入れること。ただし、空行（空白の行）は絶対に作らず、行を詰めて出力すること）
 """
-        try:
-            with st.spinner(f"Gemini（{selected_label}）がカルテ・計画書を作成中です..."):
-                genai.configure(api_key=gemini_key)
-                model = genai.GenerativeModel(selected_model)
-                response = model.generate_content(prompt)
-        except Exception as error:
-            message_level, safe_message = classify_gemini_error(error)
-            if message_level == "warning":
-                st.warning(safe_message)
-            else:
-                st.error(safe_message)
-            st.stop()
+            try:
+                with st.spinner(f"Gemini（{selected_label}）がカルテ・計画書を作成中です..."):
+                    genai.configure(api_key=gemini_key)
+                    model = genai.GenerativeModel(selected_model)
+                    response = model.generate_content(prompt)
+            except Exception as error:
+                message_level, safe_message = classify_gemini_error(error)
+                if message_level == "warning":
+                    st.warning(safe_message)
+                else:
+                    st.error(safe_message)
+                st.stop()
 
-        try:
-            response_text = response.text
-        except Exception:
-            response_text = None
+            try:
+                response_text = response.text
+            except Exception:
+                response_text = None
 
-        if not response_text or not response_text.strip():
-            if response_may_be_blocked_by_safety(response):
-                st.warning(
-                    "Geminiの安全性フィルタなどにより、レスポンス本文が返されなかった可能性があります。"
-                    "個人情報や不適切な表現が含まれていないか、入力内容を確認してください。"
-                )
-            else:
-                st.error(
-                    "Geminiのレスポンス本文を取得できませんでした。"
-                    "モデル名、利用上限、安全性フィルタ、通信状況を確認してください。"
-                )
-            st.stop()
-
-        missing_items, output_too_short, output_too_long = validate_ai_output(
-            response_text,
-            is_reevaluation=bool(patient_change),
-            require_balance=balance_measured and not bool(patient_change),
-            has_pt_free_text=bool(normalized_pt_observation),
-        )
-
-        display_text = response_text
-        translation_warning = None
-        if target_translation_language is not None:
-            plan_text = extract_rehabilitation_plan_section(response_text)
-            if plan_text is None:
-                translation_warning = (
-                    "計画書部分を抽出できなかったため、翻訳を追加できませんでした。"
-                    "日本語原文をご確認ください。"
-                )
-            else:
-                translation_prompt = build_plan_translation_prompt(
-                    plan_text,
-                    target_translation_language,
-                )
-                try:
-                    with st.spinner(f"計画書を{translation_language_label}へ翻訳中です..."):
-                        translation_response = model.generate_content(translation_prompt)
-                except Exception as error:
-                    _, safe_message = classify_gemini_error(error)
-                    translation_warning = (
-                        "計画書の翻訳に失敗しました。日本語原文をご確認ください。\n\n"
-                        f"{safe_message}"
+            if not response_text or not response_text.strip():
+                if response_may_be_blocked_by_safety(response):
+                    st.warning(
+                        "Geminiの安全性フィルタなどにより、レスポンス本文が返されなかった可能性があります。"
+                        "個人情報や不適切な表現が含まれていないか、入力内容を確認してください。"
                     )
                 else:
-                    try:
-                        translated_plan_text = translation_response.text
-                    except Exception:
-                        translated_plan_text = None
+                    st.error(
+                        "Geminiのレスポンス本文を取得できませんでした。"
+                        "モデル名、利用上限、安全性フィルタ、通信状況を確認してください。"
+                    )
+                st.stop()
 
-                    if not translated_plan_text or not translated_plan_text.strip():
-                        if response_may_be_blocked_by_safety(translation_response):
-                            translation_warning = (
-                                "安全性フィルタなどにより翻訳結果を取得できませんでした。"
-                                "日本語原文をご確認ください。"
-                            )
-                        else:
-                            translation_warning = (
-                                "翻訳結果を取得できませんでした。日本語原文をご確認ください。"
-                            )
-                    elif not is_plan_translation_usable(plan_text, translated_plan_text):
+            missing_items, output_too_short, output_too_long = validate_ai_output(
+                response_text,
+                is_reevaluation=bool(patient_change),
+                require_balance=balance_measured and not bool(patient_change),
+                has_pt_free_text=bool(normalized_pt_observation),
+            )
+
+            display_text = response_text
+            translation_warning = None
+            if target_translation_language is not None:
+                plan_text = extract_rehabilitation_plan_section(response_text)
+                if plan_text is None:
+                    translation_warning = (
+                        "計画書部分を抽出できなかったため、翻訳を追加できませんでした。"
+                        "日本語原文をご確認ください。"
+                    )
+                else:
+                    translation_prompt = build_plan_translation_prompt(
+                        plan_text,
+                        target_translation_language,
+                    )
+                    try:
+                        with st.spinner(f"計画書を{translation_language_label}へ翻訳中です..."):
+                            translation_response = model.generate_content(translation_prompt)
+                    except Exception as error:
+                        _, safe_message = classify_gemini_error(error)
                         translation_warning = (
-                            "翻訳結果が日本語原文と同一、または短すぎる可能性があるため、"
-                            "翻訳を追加しませんでした。日本語原文をご確認ください。"
+                            "計画書の翻訳に失敗しました。日本語原文をご確認ください。\n\n"
+                            f"{safe_message}"
                         )
                     else:
-                        display_text = (
-                            f"{response_text}\n\n"
-                            f"【計画書翻訳：{translation_language_label}】\n"
-                            f"{translated_plan_text.strip()}\n\n"
-                            "※AIによる参考翻訳です。使用前に医療スタッフが日本語原文と照合してください。"
-                        )
+                        try:
+                            translated_plan_text = translation_response.text
+                        except Exception:
+                            translated_plan_text = None
 
-        generated_at = datetime.datetime.now(JAPAN_TIMEZONE)
-        is_reevaluation_output = bool(patient_change)
-        # 画面操作による再実行で結果が消えないよう、session_stateへ保持する
-        st.session_state[GENERATION_RESULT_STATE_KEY] = {
-            "download_text": build_output_download_text(
-                display_text,
-                joint=joint,
-                is_reevaluation=is_reevaluation_output,
-                generated_at=generated_at,
-            ),
-            "file_name": build_output_file_name(
-                joint,
-                is_reevaluation_output,
-                generated_at,
-            ),
-            "display_text": display_text,
-            "missing_items": list(missing_items),
-            "output_too_short": output_too_short,
-            "output_too_long": output_too_long,
-            "output_length": len(response_text.strip()),
-            "translation_warning": translation_warning,
-        }
-        # 自動保存は生成した直後の1回だけ行う
-        st.session_state[PENDING_AUTO_DOWNLOAD_STATE_KEY] = True
+                        if not translated_plan_text or not translated_plan_text.strip():
+                            if response_may_be_blocked_by_safety(translation_response):
+                                translation_warning = (
+                                    "安全性フィルタなどにより翻訳結果を取得できませんでした。"
+                                    "日本語原文をご確認ください。"
+                                )
+                            else:
+                                translation_warning = (
+                                    "翻訳結果を取得できませんでした。日本語原文をご確認ください。"
+                                )
+                        elif not is_plan_translation_usable(plan_text, translated_plan_text):
+                            translation_warning = (
+                                "翻訳結果が日本語原文と同一、または短すぎる可能性があるため、"
+                                "翻訳を追加しませんでした。日本語原文をご確認ください。"
+                            )
+                        else:
+                            display_text = (
+                                f"{response_text}\n\n"
+                                f"【計画書翻訳：{translation_language_label}】\n"
+                                f"{translated_plan_text.strip()}\n\n"
+                                "※AIによる参考翻訳です。使用前に医療スタッフが日本語原文と照合してください。"
+                            )
 
-generation_result = st.session_state.get(GENERATION_RESULT_STATE_KEY)
-if generation_result:
-    st.subheader("✨ 出力結果")
-    st.warning(
-        "AI生成文は下書きです。必ず医療者が内容を確認・修正してから使用してください。\n\n"
-        "診断や治療方針の最終判断は、医師・担当医療者が行ってください。"
-    )
-    st.caption(
-        "直前に生成した結果を表示しています。入力内容を変更した場合は、"
-        "もう一度「生成開始」を押してください。"
-    )
-    if generation_result["missing_items"]:
+            generated_at = datetime.datetime.now(JAPAN_TIMEZONE)
+            is_reevaluation_output = bool(patient_change)
+            # 画面操作による再実行で結果が消えないよう、session_stateへ保持する
+            st.session_state[GENERATION_RESULT_STATE_KEY] = {
+                "download_text": build_output_download_text(
+                    display_text,
+                    joint=joint,
+                    is_reevaluation=is_reevaluation_output,
+                    generated_at=generated_at,
+                ),
+                "file_name": build_output_file_name(
+                    joint,
+                    is_reevaluation_output,
+                    generated_at,
+                ),
+                "display_text": display_text,
+                "missing_items": list(missing_items),
+                "output_too_short": output_too_short,
+                "output_too_long": output_too_long,
+                "output_length": len(response_text.strip()),
+                "translation_warning": translation_warning,
+            }
+            # 自動保存は生成した直後の1回だけ行う
+            st.session_state[PENDING_AUTO_DOWNLOAD_STATE_KEY] = True
+
+    generation_result = st.session_state.get(GENERATION_RESULT_STATE_KEY)
+    if generation_result:
+        st.subheader("✨ 出力結果")
         st.warning(
-            "AI出力に不足または形式上の確認が必要な項目があります。"
-            "医療者が内容を確認してください。\n\n"
-            f"確認候補: {', '.join(generation_result['missing_items'])}"
-        )
-    if generation_result["output_too_short"]:
-        st.warning(f"出力が短すぎる可能性があります。（{generation_result['output_length']}文字）")
-    if generation_result["output_too_long"]:
-        st.warning(f"出力が長すぎる可能性があります。（{generation_result['output_length']}文字）")
-    st.text_area("Copy & Paste", generation_result["display_text"], height=600)
-    if generation_result["translation_warning"]:
-        st.warning(generation_result["translation_warning"])
-
-    st.download_button(
-        "💾 テキストで保存",
-        data=generation_result["download_text"].encode("utf-8-sig"),
-        file_name=generation_result["file_name"],
-        mime="text/plain",
-        on_click="ignore",
-        key=f"download_{generation_result['file_name']}",
-    )
-    if st.session_state.pop(PENDING_AUTO_DOWNLOAD_STATE_KEY, False) and auto_download_enabled:
-        render_auto_download(
-            build_auto_download_html(
-                generation_result["download_text"],
-                generation_result["file_name"],
-            )
+            "AI生成文は下書きです。必ず医療者が内容を確認・修正してから使用してください。\n\n"
+            "診断や治療方針の最終判断は、医師・担当医療者が行ってください。"
         )
         st.caption(
-            f"「{generation_result['file_name']}」の自動保存を実行しました。"
-            "ダウンロードされていない場合は「テキストで保存」を押してください。"
+            "直前に生成した結果を表示しています。入力内容を変更した場合は、"
+            "もう一度「生成開始」を押してください。"
         )
+        if generation_result["missing_items"]:
+            st.warning(
+                "AI出力に不足または形式上の確認が必要な項目があります。"
+                "医療者が内容を確認してください。\n\n"
+                f"確認候補: {', '.join(generation_result['missing_items'])}"
+            )
+        if generation_result["output_too_short"]:
+            st.warning(f"出力が短すぎる可能性があります。（{generation_result['output_length']}文字）")
+        if generation_result["output_too_long"]:
+            st.warning(f"出力が長すぎる可能性があります。（{generation_result['output_length']}文字）")
+        st.text_area("Copy & Paste", generation_result["display_text"], height=600)
+        if generation_result["translation_warning"]:
+            st.warning(generation_result["translation_warning"])
+
+        st.download_button(
+            "💾 テキストで保存",
+            data=generation_result["download_text"].encode("utf-8-sig"),
+            file_name=generation_result["file_name"],
+            mime="text/plain",
+            on_click="ignore",
+            key=f"download_{generation_result['file_name']}",
+        )
+        if st.session_state.pop(PENDING_AUTO_DOWNLOAD_STATE_KEY, False) and auto_download_enabled:
+            render_auto_download(
+                build_auto_download_html(
+                    generation_result["download_text"],
+                    generation_result["file_name"],
+                )
+            )
+            st.caption(
+                f"「{generation_result['file_name']}」の自動保存を実行しました。"
+                "ダウンロードされていない場合は「テキストで保存」を押してください。"
+            )
