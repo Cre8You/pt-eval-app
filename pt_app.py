@@ -10,6 +10,10 @@ from pt_app_utils import build_output_file_name
 from pt_app_utils import classify_gemini_error
 from pt_app_utils import build_balance_assessment_lines
 from pt_app_utils import build_plan_translation_prompt
+from pt_app_utils import build_pt_free_text
+from pt_app_utils import format_mmt_prompt_item
+from pt_app_utils import has_mmt_comparison_conflict
+from pt_app_utils import MMT_COMPARISON_OPTIONS
 from pt_app_utils import build_pt_free_text_instruction
 from pt_app_utils import calculate_laxity_score
 from pt_app_utils import calculate_sebt_anterior_asymmetry
@@ -41,9 +45,9 @@ from pt_app_utils import TUG_REFERENCE_CUTOFF_SECONDS
 from pt_app_utils import validate_ai_output
 
 # アプリのバージョン情報
-APP_VERSION = "1.6.0"
-APP_UPDATED_DATE = "2026年12月6日"
-APP_UPDATE_SUMMARY = "入力画面をタブ化・職業欄とスペシャルテストを追加・MMT出力から髄節を削除"
+APP_VERSION = "1.7.0"
+APP_UPDATED_DATE = "2026年12月7日"
+APP_UPDATE_SUMMARY = "タブを8つに再編成・MMTの左右比較・問診／医師より／MRI所見欄を追加"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -57,11 +61,11 @@ html, body, [data-testid="stAppViewContainer"] { font-size: 17px; }
 [data-testid="stCheckbox"] label p { font-size: 1.02rem; }
 [role="tablist"] { gap: 0.4rem; flex-wrap: wrap; }
 [data-testid="stTab"] {
-    padding: 0.5rem 0.8rem;
+    padding: 0.45rem 0.6rem;
     border-radius: 0.6rem 0.6rem 0 0;
     background-color: rgba(128, 128, 128, 0.08);
 }
-[data-testid="stTab"] p { font-size: 1.1rem; font-weight: 700; }
+[data-testid="stTab"] p { font-size: 1.02rem; font-weight: 700; }
 [data-testid="stTab"][aria-selected="true"] { background-color: rgba(255, 75, 75, 0.12); }
 [data-testid="stButton"] button, [data-testid="stDownloadButton"] button { min-height: 3rem; font-size: 1.1rem; font-weight: 700; }
 [data-testid="stButton"] button p, [data-testid="stDownloadButton"] button p { font-size: 1.1rem; font-weight: 700; }
@@ -452,11 +456,20 @@ st.header(f"【{joint}】の評価入力")
 
 # 入力項目が多いため、診療の合間でも目的の欄にすぐ移動できるようタブで区切る
 # （タブを切り替えても入力内容は保持される）
-tab_pain_rom, tab_strength, tab_tests, tab_adl, tab_generate = st.tabs(
-    ["① 疼痛・可動域", "② 筋力・バランス", "③ 感覚・テスト", "④ 動作・ADL・情報", "⑤ 確認・生成"]
+tab_pain, tab_rom, tab_strength, tab_balance, tab_sensory, tab_adl, tab_info, tab_consider = st.tabs(
+    [
+        "① 疼痛",
+        "② ROM＆弛緩性",
+        "③ 筋力・MMT",
+        "④ バランス",
+        "⑤ 感覚・テスト",
+        "⑥ 動作・ADL",
+        "⑦ 情報",
+        "⑧ 考察・生成",
+    ]
 )
 
-with tab_pain_rom:
+with tab_pain:
     # 疼痛（NRS）
     st.subheader("⚡ 疼痛 (NRS 0-10)")
     c_nrs1, c_nrs2, c_nrs3, _ = st.columns([1, 1, 1, 3])
@@ -483,6 +496,9 @@ with tab_pain_rom:
     needs_ef = joint not in ["頸部", "腰部"]
     EF_OPTIONS = ["骨", "靭帯", "筋", "軟部組織"]
 
+    st.info("入力できたら、上の「② ROM＆弛緩性」タブへ進んでください。")
+
+with tab_rom:
     # ROM入力
     st.subheader("📐 関節可動域 (ROM)")
     st.caption(
@@ -658,7 +674,7 @@ with tab_pain_rom:
             slr_ang_l = st.number_input("SLR角度 (左)", value=None, step=1, format="%d", placeholder="70", key="slr_ang_l", help=FLEXIBILITY_TEST_HELP["SLR"])
         st.divider()
 
-    st.info("入力できたら、上の「② 筋力・バランス」タブへ進んでください。")
+    st.info("入力できたら、上の「③ 筋力・MMT」タブへ進んでください。")
 
 with tab_strength:
     # MMT入力
@@ -668,6 +684,7 @@ with tab_strength:
         "感覚・反射・症状分布などを含めて総合的に判断してください。"
     )
     mmt_opts = ["0", "1", "2", "3-", "3", "3+", "4", "5"]
+    mmt_comparisons = {}
     for item in JOINT_CONFIG[joint]["mmt"]:
         mmt_display_name = format_mmt_display_name(item)
         is_median_item = (joint == "腰部" and item in ["体幹屈筋群", "体幹伸筋群", "腹斜筋群"]) or (joint == "頸部" and item == "頚部伸筋群")
@@ -675,11 +692,25 @@ with tab_strength:
         if is_median_item:
             c1, _ = st.columns([1, 3])
             with c1:
-                mmt_results["正中"][item] = st.selectbox(mmt_display_name, mmt_opts, index=None, key=f"mc_{item}")
+                mmt_results["正中"][item] = st.selectbox(mmt_display_name, mmt_opts, index=None, key=f"mc_{item}", placeholder="未測定")
         elif side == "両側":
-            c1, c2, _ = st.columns([1, 1, 2])
-            with c1: mmt_results["右"][item] = st.selectbox(f"【右】{mmt_display_name}", mmt_opts, index=None, key=f"mr_{item}")
-            with c2: mmt_results["左"][item] = st.selectbox(f"【左】{mmt_display_name}", mmt_opts, index=None, key=f"ml_{item}")
+            # 右・左の間に、同じグレード内の左右差も表せる比較記号（＞・＝・＜）を置く
+            c1, c_cmp, c2, _ = st.columns([1, 0.55, 1, 1.45])
+            with c1: mmt_results["右"][item] = st.selectbox(f"【右】{mmt_display_name}", mmt_opts, index=None, key=f"mr_{item}", placeholder="未測定")
+            with c_cmp:
+                mmt_comparisons[item] = st.selectbox(
+                    "右と左",
+                    MMT_COMPARISON_OPTIONS,
+                    index=None,
+                    key=f"mcmp_{item}",
+                    placeholder="－",
+                    help="同じグレードでも左右差がある場合に選びます。例：右4＞左4（右のほうが強い）",
+                )
+            with c2: mmt_results["左"][item] = st.selectbox(f"【左】{mmt_display_name}", mmt_opts, index=None, key=f"ml_{item}", placeholder="未測定")
+            if has_mmt_comparison_conflict(
+                mmt_results["右"][item], mmt_results["左"][item], mmt_comparisons[item]
+            ):
+                st.warning(f"{item}：グレードと「右と左」の記号が合っていません。確認してください。")
 
     grip_strength_r = grip_strength_l = None
     if joint in GRIP_STRENGTH_JOINTS:
@@ -711,7 +742,12 @@ with tab_strength:
         grip_strength_l,
     )
 
+    st.info("入力できたら、上の「④ バランス」タブへ進んでください。")
+
+with tab_balance:
     balance_evaluation_enabled = joint in LOWER_LIMB_BALANCE_JOINTS
+    if not balance_evaluation_enabled:
+        st.info("バランス評価（TUG・片脚立位・SEBT）は、股関節・膝関節・足関節で入力できます。この部位では次のタブへ進んでください。")
     tug_seconds = None
     tug_condition = ""
     single_leg_stance_right = None
@@ -917,9 +953,9 @@ with tab_strength:
             st.caption("全項目未測定です。")
         st.divider()
 
-    st.info("入力できたら、上の「③ 感覚・テスト」タブへ進んでください。")
+    st.info("入力できたら、上の「⑤ 感覚・テスト」タブへ進んでください。")
 
-with tab_tests:
+with tab_sensory:
     # --- 感覚検査 ---
     if "sensory" in JOINT_CONFIG[joint] and JOINT_CONFIG[joint]["sensory"]:
         st.subheader("🪡 感覚検査（表在感覚異常など）")
@@ -966,7 +1002,7 @@ with tab_tests:
                 help_text = SPECIAL_TEST_HELP.get(test, "")
                 special_results["正中"][test] = st.checkbox(f"{test}", key=f"sp_正中_{test}", help=help_text)
     st.divider()
-    st.info("入力できたら、上の「④ 動作・ADL・情報」タブへ進んでください。")
+    st.info("入力できたら、上の「⑥ 動作・ADL」タブへ進んでください。")
 
 with tab_adl:
     # --- 動作観察 ---
@@ -1014,30 +1050,62 @@ with tab_adl:
                 check_results["正中"][chk] = st.checkbox(f"{chk}", key=f"ch_正中_{chk}")
     adl_notes = st.text_area("ADLに関する特記事項（その他の詳細など）", height=80)
 
-    st.divider()
+    st.info("入力できたら、上の「⑦ 情報」タブへ進んでください。")
 
-    # 他部門からの情報
-    st.subheader("🏥 他部門からの情報")
-    other_dept_info = st.text_area("医師や看護師など他部門からの共有事項", height=80, placeholder="例：医師より、右下肢の荷重は1/2PWBの指示あり。看護師より、夜間に不眠の訴えあり。")
-
-    st.divider()
-
-    # 補足評価・PT推論
-    st.subheader("🧠 補足評価・PT推論")
-    pt_observation = st.text_area(
-        "項目にない評価結果・PTの臨床推論",
-        height=120,
-        key="pt_observation",
-        help=(
-            "既存の項目にない評価結果、患者申告、姿勢・動作・歩行所見、臨床推論などを"
-            "入力してください。客観所見は該当する評価項目へ統合し、臨床推論は"
-            "理学療法評価へ反映します。"
-        ),
+with tab_info:
+    # 他部門・画像などの情報（問診と医師からの情報、MRI所見を分けて入力する）
+    st.subheader("🗣️ 問診")
+    interview_notes = st.text_area(
+        "問診（主訴、経過、受傷機転、生活・仕事・スポーツでの困りごとなど）",
+        height=110,
+        key="info_interview",
+        placeholder="例：2週間前から誘因なく右肩の痛みが出現。夜間に痛みで目が覚める。洗濯物を干す動作がつらい。",
     )
-    normalized_pt_observation = normalize_pt_free_text(pt_observation)
-
+    st.subheader("👨‍⚕️ 医師より")
+    doctor_notes = st.text_area(
+        "医師からの指示・情報（診断、荷重・運動制限、注意事項など）",
+        height=90,
+        key="info_doctor",
+        placeholder="例：右下肢は1/2PWBの指示あり。3週間は肩関節の自動運動を控える。",
+    )
+    st.subheader("🩻 MRI所見")
+    mri_findings = st.text_area(
+        "MRI所見（医師の読影結果・説明内容）",
+        height=90,
+        key="info_mri",
+        placeholder="例：L4/5椎間板の後方突出あり（医師説明）。",
+        help="医師の読影結果や説明を、そのまま入力してください。PTの推測による画像の解釈は書かないでください。",
+    )
+    st.subheader("🏥 その他の部門より（任意）")
+    other_dept_info = st.text_area(
+        "看護師・他部門からの共有事項",
+        height=70,
+        key="info_other_dept",
+        placeholder="例：看護師より、夜間に不眠の訴えあり。",
+    )
     st.divider()
-    st.info("入力できたら、上の「⑤ 確認・生成」タブで内容を確認して生成してください。")
+    st.info("入力できたら、上の「⑧ 考察・生成」タブへ進んでください。")
+
+with tab_consider:
+    # 補足評価とPT推論は分けて入力し、Geminiへはそれぞれの見出しをつけて送る
+    st.subheader("📝 補足評価")
+    supplementary_evaluation = st.text_area(
+        "項目にない評価結果・観察所見",
+        height=110,
+        key="pt_supplementary_evaluation",
+        help="既存の項目にない評価結果、姿勢・動作・歩行の観察所見などを入力してください。該当する評価項目へ統合して出力します。",
+    )
+    st.subheader("🧠 PT推論")
+    pt_reasoning = st.text_area(
+        "PTの臨床推論（問題の原因仮説、評価結果どうしの関連など）",
+        height=110,
+        key="pt_reasoning",
+        help="ここに書いた推論は、理学療法評価・優先的問題点・治療方針へ反映します。",
+    )
+    # 既存の処理（プレビュー・個人情報チェック・指示文）は1つの自由記載として扱う
+    pt_observation = build_pt_free_text(supplementary_evaluation, pt_reasoning)
+    normalized_pt_observation = normalize_pt_free_text(pt_observation)
+    st.divider()
 
 
 # Geminiへ送るROM・MMT（プレビューと送信内容で同じリストを使う）
@@ -1069,12 +1137,22 @@ for item, ref in JOINT_CONFIG[joint]["rom"].items():
 
 # 出力（カルテ）には神経支配（髄節）を入れないため、筋名のみで送信する
 # ※入力画面のラベルには、測定時の目安として髄節を表示したまま
-mmt_prompt_items = [
-    f"{item}({'' if s == '正中' else s}{value})"
+# 左右とも測定した筋は「棘上筋(右4＞左4)」のように1項目にまとめる
+mmt_prompt_items = []
+for item in JOINT_CONFIG[joint]["mmt"]:
+    mmt_item_text = format_mmt_prompt_item(
+        item,
+        right=mmt_results.get("右", {}).get(item),
+        left=mmt_results.get("左", {}).get(item),
+        comparison=mmt_comparisons.get(item),
+        median=mmt_results.get("正中", {}).get(item),
+    )
+    if mmt_item_text:
+        mmt_prompt_items.append(mmt_item_text)
+mmt_comparison_used = any(
+    mmt_comparisons.get(item) and mmt_results.get("右", {}).get(item) and mmt_results.get("左", {}).get(item)
     for item in JOINT_CONFIG[joint]["mmt"]
-    for s in sides_to_eval
-    if (value := mmt_results[s].get(item)) is not None
-]
+)
 
 # Gemini送信内容の要約プレビュー
 preview_rom_items = rom_prompt_items
@@ -1107,7 +1185,7 @@ pt_free_text_preview = (
     summarize_free_text(pt_observation) if normalized_pt_observation else "入力なし"
 )
 
-with tab_generate:
+with tab_consider:
     with st.expander("📋 Geminiへ送信する内容の要約を確認", expanded=True):
         st.markdown(
             f"""
@@ -1120,8 +1198,11 @@ with tab_generate:
 - **関節弛緩性**: {laxity_preview} / 合計{laxity_score:.1f}点
 {balance_preview_block}- **陽性テスト**: {summarize_items(preview_special_items)}
 - **ADL制限**: {summarize_items(preview_adl_items)} / 特記：{summarize_free_text(adl_notes)}
-- **他部門情報**: {summarize_free_text(other_dept_info)}
-- **PT自由記載**: {pt_free_text_preview}
+- **問診**: {summarize_free_text(interview_notes)}
+- **医師より**: {summarize_free_text(doctor_notes)}
+- **MRI所見**: {summarize_free_text(mri_findings)}
+- **その他の部門より**: {summarize_free_text(other_dept_info)}
+- **補足評価・PT推論**: {pt_free_text_preview}
 - **計画書更新用カルテ内容**: {summarize_free_text(patient_change)}
 """
         )
@@ -1133,8 +1214,12 @@ with tab_generate:
         "歩行の特記事項": motion_walking,
         "TUGの歩行補助具・介助条件": tug_condition,
         "ADLの特記事項": adl_notes,
-        "他部門からの情報": other_dept_info,
-        "PT自由記載": pt_observation,
+        "問診": interview_notes,
+        "医師より": doctor_notes,
+        "MRI所見": mri_findings,
+        "その他の部門より": other_dept_info,
+        "補足評価": supplementary_evaluation,
+        "PT推論": pt_reasoning,
         "計画書更新用カルテ内容": patient_change,
     }
     privacy_findings = detect_potential_personal_information(privacy_scan_fields)
@@ -1227,11 +1312,21 @@ with tab_generate:
                 if slr_ang_l is not None: flex_items.append(f"SLR(左{slr_ang_l}°)")
                 flexibility_str = "、".join(flex_items) if flex_items else "特記なし"
 
+            # 左右比較の記号を使った場合だけ、記号の意味と書き方を添える
+            mmt_comparison_note = (
+                "\n　※「右4＞左4」は同じグレードでも右の筋力が左より強いことを示す。"
+                "記号がある筋は「右MMT4、左MMT4（右＞左）」のように記号の意味を保って記載すること。"
+                if mmt_comparison_used
+                else ""
+            )
             common_data = f"""
 【データ】
 ・病名：{diagnosis} / 部位：{joint}
 ・職業：{occupation.strip() if occupation.strip() else "未入力"}
-・他部門からの情報：{other_dept_info if other_dept_info else "特記なし"}
+・問診（患者本人から聴取した内容）：{interview_notes.strip() if interview_notes.strip() else "入力なし"}
+・医師より：{doctor_notes.strip() if doctor_notes.strip() else "入力なし"}
+・MRI所見（医師の読影・説明。PTが新たに解釈・追加しないこと）：{mri_findings.strip() if mri_findings.strip() else "入力なし"}
+・その他の部門より：{other_dept_info.strip() if other_dept_info.strip() else "特記なし"}
 ・疼痛：{pain_str}
 ・ROM（参考値から5°以上の差、疼痛、End-Feel、左右差のいずれかがある測定値）：{"、".join(rom_list) if rom_list else "特記なし"}{motion_prompt_line}
 """
@@ -1254,14 +1349,14 @@ with tab_generate:
                 else:
                     common_data += "　未測定\n"
 
-            common_data += f"""・MMT（測定値）：{"、".join(mmt_list) if mmt_list else "特記なし"}
+            common_data += f"""・MMT（測定値）：{"、".join(mmt_list) if mmt_list else "特記なし"}{mmt_comparison_note}
 ・感覚異常：{"、".join(sensory_pos) if sensory_pos else "特記なし"}
 ・陽性テスト：{"、".join(special_pos) if special_pos else "特記なし"}
 ・動作/制限(ADL)：{adl_str}
 """
             if normalized_pt_observation:
                 common_data += (
-                    "・PT自由記載（客観所見・患者申告・臨床推論が混在する可能性あり）："
+                    "・PT自由記載（［補足評価］はPTの追加評価・観察所見、［PT推論］はPTの臨床推論）："
                     f"{normalized_pt_observation}\n"
                 )
             else:

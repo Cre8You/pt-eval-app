@@ -1045,3 +1045,51 @@ def build_auto_download_html(text, file_name):
   }}
 }})();
 </script>"""
+
+
+# --- MMTの左右比較 ---
+# 同じグレードでも左右差があることがあるため、右と左の間に比較記号を選べるようにする
+MMT_GRADE_ORDER = ("0", "1", "2", "3-", "3", "3+", "4", "5")
+MMT_COMPARISON_OPTIONS = ("＞", "＝", "＜")
+
+
+def format_mmt_prompt_item(muscle_name, right=None, left=None, comparison=None, median=None):
+    """Geminiへ送るMMTの1項目を作る。未測定ならNoneを返す。
+
+    例：棘上筋(右4＞左4)、棘上筋(右4、左5)、棘上筋(右4)、体幹屈筋群(4)
+    """
+    if median is not None:
+        return f"{muscle_name}({median})"
+    if right is not None and left is not None:
+        separator = comparison if comparison in MMT_COMPARISON_OPTIONS else "、"
+        return f"{muscle_name}(右{right}{separator}左{left})"
+    if right is not None:
+        return f"{muscle_name}(右{right})"
+    if left is not None:
+        return f"{muscle_name}(左{left})"
+    return None
+
+
+def has_mmt_comparison_conflict(right, left, comparison):
+    """グレードの大小と比較記号が食い違っていればTrueを返す（例：右5・左4なのに「＜」）。"""
+    if comparison not in MMT_COMPARISON_OPTIONS or right is None or left is None:
+        return False
+    if right not in MMT_GRADE_ORDER or left not in MMT_GRADE_ORDER:
+        return False
+    right_rank = MMT_GRADE_ORDER.index(right)
+    left_rank = MMT_GRADE_ORDER.index(left)
+    if right_rank == left_rank:
+        # 同じグレード内の左右差を表すため、どの記号でも矛盾しない
+        return False
+    expected = "＞" if right_rank > left_rank else "＜"
+    return comparison != expected
+
+
+def build_pt_free_text(supplementary_evaluation, pt_reasoning):
+    """補足評価とPT推論を、見出しつきの1つの自由記載にまとめる（空欄は含めない）。"""
+    parts = []
+    if str(supplementary_evaluation or "").strip():
+        parts.append(f"［補足評価］{str(supplementary_evaluation).strip()}")
+    if str(pt_reasoning or "").strip():
+        parts.append(f"［PT推論］{str(pt_reasoning).strip()}")
+    return "\n".join(parts)
