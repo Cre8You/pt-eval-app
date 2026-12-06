@@ -43,7 +43,7 @@ from pt_app_utils import validate_ai_output
 # アプリのバージョン情報
 APP_VERSION = "1.6.0"
 APP_UPDATED_DATE = "2026年12月6日"
-APP_UPDATE_SUMMARY = "入力画面をタブ化・スペシャルテスト追加・MMT出力から髄節を削除"
+APP_UPDATE_SUMMARY = "入力画面をタブ化・職業欄とスペシャルテストを追加・MMT出力から髄節を削除"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -385,6 +385,19 @@ with st.sidebar:
         "",
         placeholder="例：腰椎椎間板ヘルニア",
     )
+    # 職業は目標設定や参加制限の検討に使う。Geminiへ送るため、勤務先名などは書かない
+    occupation = st.text_input(
+        "職業（任意）",
+        "",
+        placeholder="例：事務職（デスクワーク中心）",
+        help=(
+            "職種や仕事内容がわかる程度で入力してください。"
+            "例：事務職（デスクワーク中心）、建設業（重量物の運搬あり）、介護職、"
+            "主婦・主夫、学生（部活動：サッカー）、無職。"
+            "会社名・学校名・店舗名など、個人の特定につながる情報は書かないでください。"
+        ),
+    )
+    st.caption("職業欄には会社名・学校名などは書かず、職種や仕事内容だけを入力してください。")
 
     onset_date = st.date_input("発症日", datetime.date.today())
     rehab_start_date = st.date_input("リハ開始日", datetime.date.today())
@@ -1099,6 +1112,7 @@ with tab_generate:
         st.markdown(
             f"""
 - **病名 / 評価部位**: {diagnosis} / {joint}
+- **職業**: {summarize_free_text(occupation)}
 - **疼痛**: 安静時{nrs_rest}、夜間時{nrs_night}、動作時{nrs_move}、特記：{summarize_free_text(pain_notes)}
 - **ROM（参考値から5°以上の差、または疼痛・End-Feel・左右差あり）**: {summarize_items(preview_rom_items)}
 - **MMT（測定値）**: {summarize_items(preview_mmt_items)}
@@ -1114,6 +1128,7 @@ with tab_generate:
 
     privacy_scan_fields = {
         "病名": diagnosis,
+        "職業": occupation,
         "疼痛の特記事項": pain_notes,
         "歩行の特記事項": motion_walking,
         "TUGの歩行補助具・介助条件": tug_condition,
@@ -1215,6 +1230,7 @@ with tab_generate:
             common_data = f"""
 【データ】
 ・病名：{diagnosis} / 部位：{joint}
+・職業：{occupation.strip() if occupation.strip() else "未入力"}
 ・他部門からの情報：{other_dept_info if other_dept_info else "特記なし"}
 ・疼痛：{pain_str}
 ・ROM（参考値から5°以上の差、疼痛、End-Feel、左右差のいずれかがある測定値）：{"、".join(rom_list) if rom_list else "特記なし"}{motion_prompt_line}
@@ -1266,6 +1282,17 @@ with tab_generate:
                 balance_initial_output_instruction = "・バランス評価の測定値が1つ以上ある場合は、「バランス評価：」を単独行で表示し、測定された項目だけを次行以降へ全角スペース1つで字下げして記載してください。TUG、片脚立位時間、SEBT Composite score、前方到達左右差を入力どおりに記載し、参考値は断定せず統合的な所見としてください。すべて未測定の場合は「異常なし」と推測して出力せず、バランス評価項目自体を省略してください。"
                 balance_reevaluation_instruction = "・バランス評価の測定値がある場合は、優先的問題点、目標、治療方針の判断材料へ含めてください。ただし、【実施プログラム】には計画書更新用カルテ内容に記載されていないプログラムを追加しないでください。"
         
+            # 職業がある場合だけ、目標・方針へ反映するよう指示する（未入力なら推測させない）
+            if occupation.strip():
+                occupation_instruction = """
+【職業の反映】
+・入力された職業から想定される仕事上の動作・姿勢・負荷（例：長時間座位、重量物の運搬、立ち仕事）を考慮し、短期目標、長期目標、治療方針、参加制限に対する具体的な対応方針へ反映してください。
+・電子カルテ用の出力がある場合は、理学療法評価の中で職業上の動作と評価結果の関連に触れてください。
+・職業から一般的に想定される内容は「〜が想定される」など非断定的に記載し、入力されていない勤務時間、職場環境、復職時期などを事実として追加しないでください。
+"""
+            else:
+                occupation_instruction = "・職業は未入力です。職業や仕事内容を推測して記載しないでください。"
+
             if patient_change:
                 prompt = f"""
 あなたは19年の経験を持つベテラン理学療法士です。以下の評価データと【計画書更新用カルテ内容】をもとに、指定された【条件】を厳格に守って文章を作成してください。
@@ -1275,6 +1302,7 @@ with tab_generate:
 【条件】
 {balance_interpretation_instruction}
 {balance_reevaluation_instruction}
+{occupation_instruction}
 {build_pt_free_text_instruction(is_reevaluation=True)}
 今回は「計画書の更新」です。以下の【11項目】のみを出力してください。挨拶や前置きは不要です。文章中での強調記号（カッコやアスタリスク等）は一切使用しないでください（指定した項目名のみ【】を使用可）。
 ・【疼痛について】（20文字以内。変化の経過を踏まえて記載）
@@ -1306,6 +1334,7 @@ with tab_generate:
 {common_data}
 【条件】
 {balance_interpretation_instruction}
+{occupation_instruction}
 {build_pt_free_text_instruction(is_reevaluation=False)}
 以下の構成と文字数制限を必ず遵守して出力してください。挨拶や前置きは不要です。いきなり【電子カルテ用】から出力してください。文章中での強調記号（カッコやアスタリスク等）は一切使用しないでください（指定した項目名のみ【】を使用可）。ただし、電子カルテ用の筋力項目では、筋名に付記した髄節レベルの括弧表記（例：棘上筋（C5-C6））をそのまま使用してください。
 【電子カルテ用】
