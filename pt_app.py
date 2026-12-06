@@ -47,7 +47,7 @@ from pt_app_utils import validate_ai_output
 # アプリのバージョン情報
 APP_VERSION = "1.7.0"
 APP_UPDATED_DATE = "2026年12月7日"
-APP_UPDATE_SUMMARY = "タブを8つに再編成・MMTの左右比較・問診／医師より／MRI所見欄を追加"
+APP_UPDATE_SUMMARY = "タブを8つに再編成・MMTの左右比較・問診／医師より／MRI所見・目標欄を追加"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -1102,6 +1102,25 @@ with tab_consider:
         key="pt_reasoning",
         help="ここに書いた推論は、理学療法評価・優先的問題点・治療方針へ反映します。",
     )
+    # PTが立てた目標。入力があれば計画書の短期・長期目標はこれをもとに作る
+    st.subheader("🎯 目標")
+    goal_short_column, goal_long_column = st.columns(2)
+    with goal_short_column:
+        short_term_goal = st.text_area(
+            "短期目標（任意）",
+            height=100,
+            key="pt_short_term_goal",
+            placeholder="例：2週間で夜間痛が消失し、洗濯物を干す動作が痛みなく行える",
+            help="入力した場合は、計画書の【短期目標】をこの内容をもとに作成します。空欄ならAIが評価結果から作成します。",
+        )
+    with goal_long_column:
+        long_term_goal = st.text_area(
+            "長期目標（任意）",
+            height=100,
+            key="pt_long_term_goal",
+            placeholder="例：3か月で仕事に痛みなく復帰する",
+            help="入力した場合は、計画書の【長期目標】をこの内容をもとに作成します。空欄ならAIが評価結果から作成します。",
+        )
     # 既存の処理（プレビュー・個人情報チェック・指示文）は1つの自由記載として扱う
     pt_observation = build_pt_free_text(supplementary_evaluation, pt_reasoning)
     normalized_pt_observation = normalize_pt_free_text(pt_observation)
@@ -1203,6 +1222,8 @@ with tab_consider:
 - **MRI所見**: {summarize_free_text(mri_findings)}
 - **その他の部門より**: {summarize_free_text(other_dept_info)}
 - **補足評価・PT推論**: {pt_free_text_preview}
+- **短期目標（PT入力）**: {summarize_free_text(short_term_goal) if short_term_goal.strip() else "入力なし（AIが作成）"}
+- **長期目標（PT入力）**: {summarize_free_text(long_term_goal) if long_term_goal.strip() else "入力なし（AIが作成）"}
 - **計画書更新用カルテ内容**: {summarize_free_text(patient_change)}
 """
         )
@@ -1220,6 +1241,8 @@ with tab_consider:
         "その他の部門より": other_dept_info,
         "補足評価": supplementary_evaluation,
         "PT推論": pt_reasoning,
+        "短期目標": short_term_goal,
+        "長期目標": long_term_goal,
         "計画書更新用カルテ内容": patient_change,
     }
     privacy_findings = detect_potential_personal_information(privacy_scan_fields)
@@ -1377,6 +1400,21 @@ with tab_consider:
                 balance_initial_output_instruction = "・バランス評価の測定値が1つ以上ある場合は、「バランス評価：」を単独行で表示し、測定された項目だけを次行以降へ全角スペース1つで字下げして記載してください。TUG、片脚立位時間、SEBT Composite score、前方到達左右差を入力どおりに記載し、参考値は断定せず統合的な所見としてください。すべて未測定の場合は「異常なし」と推測して出力せず、バランス評価項目自体を省略してください。"
                 balance_reevaluation_instruction = "・バランス評価の測定値がある場合は、優先的問題点、目標、治療方針の判断材料へ含めてください。ただし、【実施プログラム】には計画書更新用カルテ内容に記載されていないプログラムを追加しないでください。"
         
+            # PTが目標を入力した場合は、その内容を計画書の目標の土台にする
+            goal_lines = []
+            if short_term_goal.strip():
+                goal_lines.append(f"・PTが設定した短期目標：{short_term_goal.strip()}")
+            if long_term_goal.strip():
+                goal_lines.append(f"・PTが設定した長期目標：{long_term_goal.strip()}")
+            if goal_lines:
+                pt_goal_block = "\n".join(goal_lines) + """
+【PTが設定した目標の扱い】
+・PTが設定した目標がある場合、計画書の【短期目標】【長期目標】はその内容をもとに作成し、目標の内容・期間・数値・動作を変えないでください。指定の文字数に収まるよう表現だけを整えてください。
+・PTが設定した目標は、治療方針、参加制限・機能障害に対する具体的な対応方針とも矛盾しないように反映してください。
+・PTが設定していない側の目標（短期または長期）は、従来どおり評価結果から作成してください。
+"""
+            else:
+                pt_goal_block = ""
             # 職業がある場合だけ、目標・方針へ反映するよう指示する（未入力なら推測させない）
             if occupation.strip():
                 occupation_instruction = """
@@ -1398,6 +1436,7 @@ with tab_consider:
 {balance_interpretation_instruction}
 {balance_reevaluation_instruction}
 {occupation_instruction}
+{pt_goal_block}
 {build_pt_free_text_instruction(is_reevaluation=True)}
 今回は「計画書の更新」です。以下の【11項目】のみを出力してください。挨拶や前置きは不要です。文章中での強調記号（カッコやアスタリスク等）は一切使用しないでください（指定した項目名のみ【】を使用可）。
 ・【疼痛について】（20文字以内。変化の経過を踏まえて記載）
@@ -1430,6 +1469,7 @@ with tab_consider:
 【条件】
 {balance_interpretation_instruction}
 {occupation_instruction}
+{pt_goal_block}
 {build_pt_free_text_instruction(is_reevaluation=False)}
 以下の構成と文字数制限を必ず遵守して出力してください。挨拶や前置きは不要です。いきなり【電子カルテ用】から出力してください。文章中での強調記号（カッコやアスタリスク等）は一切使用しないでください（指定した項目名のみ【】を使用可）。ただし、電子カルテ用の筋力項目では、筋名に付記した髄節レベルの括弧表記（例：棘上筋（C5-C6））をそのまま使用してください。
 【電子カルテ用】
