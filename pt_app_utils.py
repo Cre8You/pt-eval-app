@@ -1093,3 +1093,128 @@ def build_pt_free_text(supplementary_evaluation, pt_reasoning):
     if str(pt_reasoning or "").strip():
         parts.append(f"［PT推論］{str(pt_reasoning).strip()}")
     return "\n".join(parts)
+
+
+# --- ROM・MMTの表形式出力 ---
+# 電子カルテは文字だけなので、等幅フォントで列がそろうよう半角スペースで幅を合わせ、
+# 等幅でない画面でも読めるよう列の間に「｜」を入れる
+ROM_TABLE_MARKER = "［ROM表］"
+MMT_TABLE_MARKER = "［MMT表］"
+
+
+def text_display_width(text):
+    """全角を2、半角を1として文字列の表示幅を返す。"""
+    import unicodedata
+
+    return sum(2 if unicodedata.east_asian_width(ch) in ("F", "W", "A") else 1 for ch in str(text))
+
+
+def build_text_table(headers, rows, indent="　"):
+    """見出しと行から、列をそろえた文字の表（行のリスト）を作る。行がなければ空リスト。"""
+    if not rows:
+        return []
+    table = [list(map(str, headers))] + [[str(cell) for cell in row] for row in rows]
+    widths = [max(text_display_width(row[i]) for row in table) for i in range(len(headers))]
+    lines = []
+    for row in table:
+        cells = [cell + " " * (widths[i] - text_display_width(cell)) for i, cell in enumerate(row)]
+        lines.append(indent + " ｜ ".join(cells).rstrip())
+    return lines
+
+
+def format_rom_table_cell(value, has_pain=False, end_feel=None):
+    """ROMの1マス。例：120°(痛)[骨・筋]。未測定は「－」。"""
+    if value is None or value == "":
+        return "－"
+    if isinstance(value, (int, float)):
+        text = f"{format_measurement_value(value)}°"
+    else:
+        # 結帯動作（Th4-8など）は角度ではないので°をつけない
+        text = str(value)
+    if has_pain:
+        text += "(痛)"
+    if end_feel:
+        text += f"[{'・'.join(end_feel)}]"
+    return text
+
+
+def insert_measurement_table(text, heading, marker, table_lines, fallback_before="理学療法評価："):
+    """AI出力の目印行を表に置き換える。目印がなければ見出しの直後、見出しもなければ理学療法評価の前に入れる。"""
+    if not table_lines:
+        return text.replace(f"　{marker}\n", "").replace(marker, "")
+    table_block = "\n".join(table_lines)
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if marker in line:
+            lines[index] = table_block
+            return "\n".join(lines)
+    for index, line in enumerate(lines):
+        if line.strip() == heading:
+            lines.insert(index + 1, table_block)
+            return "\n".join(lines)
+    for index, line in enumerate(lines):
+        if line.strip().startswith(fallback_before):
+            lines[index:index] = [heading, table_block]
+            return "\n".join(lines)
+    return text
+
+
+# --- プロトコールのWeb検索（Google検索グラウンディング） ---
+# 無料枠のAPIキーでは gemini-3 系の検索グラウンディングが使えないため、
+# 検索は無料枠でも使える gemini-2.5-flash で行う（2026年12月時点の料金ページで確認）
+PROTOCOL_SEARCH_MODEL = "gemini-2.5-flash"
+PROTOCOL_MAX_SOURCES = 8
+
+
+def build_protocol_prompt(keyword, base_date):
+    """プロトコール検索用の指示文。患者の評価データは含めず、キーワードと基準日だけを使う。"""
+    date_text = base_date.strftime("%Y/%m/%d") if hasattr(base_date, "strftime") else str(base_date)
+    return f"""あなたは整形外科リハビリテーションのエビデンスに詳しい理学療法士です。Google検索を使い、次のキーワードに関するリハビリテーションプロトコールを調べて日本語でまとめてください。
+キーワード：{str(keyword).strip()}
+基準日：{date_text}
+【条件】
+・基準日時点で公開されている情報のうち、最新でエビデンスレベルの高いもの（診療ガイドライン、システマティックレビュー・メタアナリシス、ランダム化比較試験、学会・専門機関の公式プロトコール）を優先してください。基準日より後に公開された情報は使わないでください。
+・時期（受傷後・術後の週数など）ごとの目標、主な運動内容、次の段階へ進む基準、注意点・禁忌を、箇条書きで簡潔にまとめてください（全体で600文字程度まで）。
+・各内容には根拠となる出典（団体名または著者、タイトル、発行年）とエビデンスの種類（ガイドラインの推奨度、システマティックレビュー、RCTなど）を付けてください。
+・検索で確認できなかった内容や、出典がはっきりしない内容は【要確認】と明記し、推測で補わないでください。
+・強調記号（アスタリスクなど）は使わず、挨拶や前置きは不要です。
+・個々の患者への適用は、担当医・担当理学療法士が判断する前提で書いてください。"""
+
+
+def extract_grounding_sources(response, limit=PROTOCOL_MAX_SOURCES):
+    """検索グラウンディングの参照元（タイトル・URL）を重複なしで取り出す。"""
+    sources = []
+    seen = set()
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        for candidate in candidates:
+            metadata = getattr(candidate, "grounding_metadata", None)
+            for chunk in getattr(metadata, "grounding_chunks", None) or []:
+                web = getattr(chunk, "web", None)
+                uri = getattr(web, "uri", None)
+                if not uri or uri in seen:
+                    continue
+                seen.add(uri)
+                title = getattr(web, "title", None) or getattr(web, "domain", None) or "（タイトル不明）"
+                sources.append((str(title), str(uri)))
+                if len(sources) >= limit:
+                    return sources
+    except Exception:
+        return sources
+    return sources
+
+
+def build_protocol_section(keyword, base_date, protocol_text, sources):
+    """出力の最後に付ける【参考プロトコール】の文章を作る。"""
+    date_text = base_date.strftime("%Y/%m/%d") if hasattr(base_date, "strftime") else str(base_date)
+    lines = [
+        f"【参考プロトコール：{str(keyword).strip()}（基準日 {date_text}）】",
+        str(protocol_text).strip(),
+    ]
+    if sources:
+        lines.append("参照したWebページ（Google検索）：")
+        lines.extend(f"・{title} {uri}" for title, uri in sources)
+    else:
+        lines.append("参照したWebページ：検索結果の出典を取得できませんでした【要確認】")
+    lines.append("※AIがWeb検索をもとに要約した参考情報です。使用前に原典で内容・版数・発行年を確認してください。")
+    return "\n".join(lines)

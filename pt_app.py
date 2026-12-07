@@ -1,6 +1,7 @@
 import streamlit as st
 import streamlit.components.v1 as components
-import google.generativeai as genai
+from google import genai
+from google.genai import types as genai_types
 import datetime
 from zoneinfo import ZoneInfo
 
@@ -11,6 +12,15 @@ from pt_app_utils import classify_gemini_error
 from pt_app_utils import build_balance_assessment_lines
 from pt_app_utils import build_plan_translation_prompt
 from pt_app_utils import build_pt_free_text
+from pt_app_utils import build_protocol_prompt
+from pt_app_utils import build_protocol_section
+from pt_app_utils import extract_grounding_sources
+from pt_app_utils import PROTOCOL_SEARCH_MODEL
+from pt_app_utils import build_text_table
+from pt_app_utils import format_rom_table_cell
+from pt_app_utils import insert_measurement_table
+from pt_app_utils import MMT_TABLE_MARKER
+from pt_app_utils import ROM_TABLE_MARKER
 from pt_app_utils import format_mmt_prompt_item
 from pt_app_utils import has_mmt_comparison_conflict
 from pt_app_utils import MMT_COMPARISON_OPTIONS
@@ -47,7 +57,7 @@ from pt_app_utils import validate_ai_output
 # アプリのバージョン情報
 APP_VERSION = "1.7.0"
 APP_UPDATED_DATE = "2026年12月7日"
-APP_UPDATE_SUMMARY = "タブを8つに再編成・MMTの左右比較・問診／医師より／MRI所見・目標欄を追加"
+APP_UPDATE_SUMMARY = "ROM・MMTの表形式出力・プロトコール検索・計画書更新タブ・タブ再編成・後継SDKへ移行"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -424,17 +434,6 @@ with st.sidebar:
         sides_to_eval = ["右", "左"]
 
     st.divider()
-    st.header("🔄 計画書更新（再評価）")
-    patient_change = st.text_area(
-        "計画書更新用カルテ内容（任意）",
-        placeholder=(
-            "毎月の計画書更新時に、前回以降のカルテ内容を貼り付けてください。"
-            "入力がある場合は計画書更新モードになります。"
-        ),
-        height=120,
-    )
-
-    st.divider()
     st.header("💾 出力の保存")
     auto_download_enabled = st.checkbox(
         "生成と同時にテキストファイルを自動保存する",
@@ -456,7 +455,7 @@ st.header(f"【{joint}】の評価入力")
 
 # 入力項目が多いため、診療の合間でも目的の欄にすぐ移動できるようタブで区切る
 # （タブを切り替えても入力内容は保持される）
-tab_pain, tab_rom, tab_strength, tab_balance, tab_sensory, tab_adl, tab_info, tab_consider = st.tabs(
+tab_pain, tab_rom, tab_strength, tab_balance, tab_sensory, tab_adl, tab_info, tab_plan_update, tab_consider = st.tabs(
     [
         "① 疼痛",
         "② ROM＆弛緩性",
@@ -465,7 +464,8 @@ tab_pain, tab_rom, tab_strength, tab_balance, tab_sensory, tab_adl, tab_info, ta
         "⑤ 感覚・テスト",
         "⑥ 動作・ADL",
         "⑦ 情報",
-        "⑧ 考察・生成",
+        "⑧ 計画書更新",
+        "⑨ 考察・生成",
     ]
 )
 
@@ -1084,9 +1084,28 @@ with tab_info:
         placeholder="例：看護師より、夜間に不眠の訴えあり。",
     )
     st.divider()
-    st.info("入力できたら、上の「⑧ 考察・生成」タブへ進んでください。")
+    st.info("初回評価なら「⑨ 考察・生成」へ、毎月の計画書更新なら「⑧ 計画書更新」へ進んでください。")
+
+with tab_plan_update:
+    # 毎月の計画書更新（再評価）用。入力がある場合だけ計画書更新モードで生成する
+    st.subheader("🔄 計画書更新（再評価）")
+    st.caption(
+        "毎月の計画書更新のときだけ使います。前回以降のカルテ内容を貼り付けると、"
+        "その内容から計画書を作成します（計画書更新モード）。初回評価のときは空欄のままにしてください。"
+    )
+    patient_change = st.text_area(
+        "計画書更新用カルテ内容",
+        height=260,
+        key="plan_update_karte",
+        placeholder="前回の計画書作成以降のカルテ内容を貼り付けてください。患者氏名などの個人情報は消してから貼り付けてください。",
+    )
+    if patient_change.strip():
+        st.success("計画書更新モードで生成します。")
+    st.info("入力できたら、上の「⑨ 考察・生成」タブへ進んでください。")
 
 with tab_consider:
+    if patient_change.strip():
+        st.info("🔄 計画書更新モードです（⑧に入力があります）。初回評価を作る場合は⑧を空欄にしてください。")
     # 補足評価とPT推論は分けて入力し、Geminiへはそれぞれの見出しをつけて送る
     st.subheader("📝 補足評価")
     supplementary_evaluation = st.text_area(
@@ -1121,6 +1140,28 @@ with tab_consider:
             placeholder="例：3か月で仕事に痛みなく復帰する",
             help="入力した場合は、計画書の【長期目標】をこの内容をもとに作成します。空欄ならAIが評価結果から作成します。",
         )
+    # --- プロトコール（任意）：キーワードがあれば、基準日時点の高エビデンスなプロトコールをWeb検索して追記 ---
+    st.subheader("📚 プロトコール（任意）")
+    protocol_keyword_column, protocol_date_column = st.columns([2, 1])
+    with protocol_keyword_column:
+        protocol_keyword = st.text_input(
+            "キーワード",
+            key="protocol_keyword",
+            placeholder="例：ACL再建術後、腱板修復術後、人工膝関節置換術後",
+            help="空欄ならプロトコールは付けません。疾患名・術式など一般的な言葉だけを入力してください。",
+        )
+    with protocol_date_column:
+        protocol_base_date = st.date_input(
+            "基準日",
+            datetime.date.today(),
+            key="protocol_base_date",
+            help="この日の時点で公開されている情報だけを使うよう指示します。",
+        )
+    st.caption(
+        "Google検索にはキーワードと基準日だけを使い、患者さんの評価データは送りません。"
+        f"検索は無料キーでも使える {PROTOCOL_SEARCH_MODEL} で行います（無料枠は1日あたりの回数に上限があります）。"
+    )
+
     # 既存の処理（プレビュー・個人情報チェック・指示文）は1つの自由記載として扱う
     pt_observation = build_pt_free_text(supplementary_evaluation, pt_reasoning)
     normalized_pt_observation = normalize_pt_free_text(pt_observation)
@@ -1172,6 +1213,53 @@ mmt_comparison_used = any(
     mmt_comparisons.get(item) and mmt_results.get("右", {}).get(item) and mmt_results.get("左", {}).get(item)
     for item in JOINT_CONFIG[joint]["mmt"]
 )
+
+# --- カルテに載せるROM・MMTの表（AIに書かせず、入力値からアプリが作る） ---
+# 測定したすべての値を載せる（Geminiへの判断材料は上の絞り込み済みリストのまま）
+rom_bilateral_rows = []
+rom_median_rows = []
+for item in JOINT_CONFIG[joint]["rom"]:
+    if "正中" in rom_results and rom_results["正中"].get(item) not in (None, ""):
+        rom_median_rows.append([
+            item,
+            format_rom_table_cell(
+                rom_results["正中"].get(item),
+                rom_pain_results["正中"].get(item),
+                endfeel_results["正中"].get(item) if needs_ef else None,
+            ),
+        ])
+    right_value = rom_results.get("右", {}).get(item)
+    left_value = rom_results.get("左", {}).get(item)
+    if right_value in (None, "") and left_value in (None, ""):
+        continue
+    rom_bilateral_rows.append([
+        item,
+        format_rom_table_cell(right_value, rom_pain_results["右"].get(item), endfeel_results["右"].get(item) if needs_ef else None),
+        format_rom_table_cell(left_value, rom_pain_results["左"].get(item), endfeel_results["左"].get(item) if needs_ef else None),
+    ])
+rom_table_lines = build_text_table(["項目", "右", "左"], rom_bilateral_rows) + build_text_table(
+    ["項目", "測定値"], rom_median_rows
+)
+
+mmt_bilateral_rows = []
+mmt_median_rows = []
+for item in JOINT_CONFIG[joint]["mmt"]:
+    if mmt_results.get("正中", {}).get(item) is not None:
+        mmt_median_rows.append([item, mmt_results["正中"][item]])
+        continue
+    right_grade = mmt_results.get("右", {}).get(item)
+    left_grade = mmt_results.get("左", {}).get(item)
+    if right_grade is None and left_grade is None:
+        continue
+    row = [item, right_grade or "－"]
+    if mmt_comparison_used:
+        comparison = mmt_comparisons.get(item) if right_grade and left_grade else None
+        row.append(comparison or "")
+    row.append(left_grade or "－")
+    mmt_bilateral_rows.append(row)
+mmt_table_lines = build_text_table(
+    ["筋", "右", "比較", "左"] if mmt_comparison_used else ["筋", "右", "左"], mmt_bilateral_rows
+) + build_text_table(["筋", "MMT"], mmt_median_rows)
 
 # Gemini送信内容の要約プレビュー
 preview_rom_items = rom_prompt_items
@@ -1225,6 +1313,7 @@ with tab_consider:
 - **短期目標（PT入力）**: {summarize_free_text(short_term_goal) if short_term_goal.strip() else "入力なし（AIが作成）"}
 - **長期目標（PT入力）**: {summarize_free_text(long_term_goal) if long_term_goal.strip() else "入力なし（AIが作成）"}
 - **計画書更新用カルテ内容**: {summarize_free_text(patient_change)}
+- **プロトコール検索**: {("キーワード「" + protocol_keyword.strip() + "」、基準日" + protocol_base_date.strftime("%Y/%m/%d")) if protocol_keyword.strip() else "なし"}
 """
         )
 
@@ -1241,6 +1330,7 @@ with tab_consider:
         "その他の部門より": other_dept_info,
         "補足評価": supplementary_evaluation,
         "PT推論": pt_reasoning,
+        "プロトコールのキーワード": protocol_keyword,
         "短期目標": short_term_goal,
         "長期目標": long_term_goal,
         "計画書更新用カルテ内容": patient_change,
@@ -1483,11 +1573,10 @@ with tab_consider:
   疼痛：
   　安静時0、夜間時0、動作時0
   関節可動域：
-  　肩関節屈曲：右120°、左180°
-  　肩関節外転：右100°、左180°
+  　［ROM表］
   筋力：
-  　棘上筋は右MMT4、左MMT5であった。
-  　三角筋(前・中・後)は右MMT4、左MMT5であった。
+  　［MMT表］
+・ROMとMMTの測定値は、アプリが入力値から表を作って「［ROM表］」「［MMT表］」の目印と置き換えます。関節可動域・筋力の見出しの次の行には目印だけを書き、測定値を文章や「、」区切りで書き並べないでください。疼痛を伴う制限や左右差など、測定値以外の補足がある場合だけ、目印の次の行に全角スペースで字下げして簡潔に書いてください。入力データにROMまたはMMTの測定値がない場合は、その目印と見出しは書かないでください。
 ・優先順位が高い問題点を「優先的問題点：」の単独行に続けて、各結果行を全角スペースで字下げし、必ず「　＃1 〇〇」「　＃2 〇〇」「　＃3 〇〇」の3行で記載してください（改善が見込める、かつ構造化評価とPT自由記載に明示された推論から導き出される視点から判断。1項目につき30文字程度で簡潔に）。
 ・最後に必ず以下の期限をそのまま記載してください：
   【標準算定期限】：{std_deadline_str}
@@ -1507,9 +1596,13 @@ with tab_consider:
 """
             try:
                 with st.spinner(f"Gemini（{selected_label}）がカルテ・計画書を作成中です..."):
-                    genai.configure(api_key=gemini_key)
-                    model = genai.GenerativeModel(selected_model)
-                    response = model.generate_content(prompt)
+                    # google-genai（後継SDK）で呼び出す。旧SDK google-generativeai はサポート終了
+                    # ※Clientは変数に保持すること（使い捨てにすると途中で閉じられて通信できなくなる）
+                    gemini_client = genai.Client(api_key=gemini_key)
+                    response = gemini_client.models.generate_content(
+                        model=selected_model,
+                        contents=prompt,
+                    )
             except Exception as error:
                 message_level, safe_message = classify_gemini_error(error)
                 if message_level == "warning":
@@ -1536,6 +1629,15 @@ with tab_consider:
                     )
                 st.stop()
 
+            # 電子カルテ用（初回評価）では、目印をROM・MMTの表に置き換える
+            if not patient_change:
+                response_text = insert_measurement_table(
+                    response_text, "関節可動域：", ROM_TABLE_MARKER, rom_table_lines
+                )
+                response_text = insert_measurement_table(
+                    response_text, "筋力：", MMT_TABLE_MARKER, mmt_table_lines
+                )
+
             missing_items, output_too_short, output_too_long = validate_ai_output(
                 response_text,
                 is_reevaluation=bool(patient_change),
@@ -1559,7 +1661,10 @@ with tab_consider:
                     )
                     try:
                         with st.spinner(f"計画書を{translation_language_label}へ翻訳中です..."):
-                            translation_response = model.generate_content(translation_prompt)
+                            translation_response = gemini_client.models.generate_content(
+                                model=selected_model,
+                                contents=translation_prompt,
+                            )
                     except Exception as error:
                         _, safe_message = classify_gemini_error(error)
                         translation_warning = (
@@ -1595,6 +1700,36 @@ with tab_consider:
                                 "※AIによる参考翻訳です。使用前に医療スタッフが日本語原文と照合してください。"
                             )
 
+            # プロトコール：キーワードがある場合だけ、検索グラウンディングつきで別に問い合わせる
+            protocol_warning = None
+            if protocol_keyword.strip():
+                try:
+                    with st.spinner(f"「{protocol_keyword.strip()}」のプロトコールを検索中です..."):
+                        protocol_response = gemini_client.models.generate_content(
+                            model=PROTOCOL_SEARCH_MODEL,
+                            contents=build_protocol_prompt(protocol_keyword, protocol_base_date),
+                            config=genai_types.GenerateContentConfig(
+                                tools=[genai_types.Tool(google_search=genai_types.GoogleSearch())]
+                            ),
+                        )
+                    protocol_text = getattr(protocol_response, "text", None)
+                except Exception as error:
+                    _, safe_message = classify_gemini_error(error)
+                    protocol_text = None
+                    protocol_warning = f"プロトコールの検索に失敗したため、追記しませんでした。\n\n{safe_message}"
+                if protocol_text and protocol_text.strip():
+                    display_text = (
+                        f"{display_text}\n\n"
+                        + build_protocol_section(
+                            protocol_keyword,
+                            protocol_base_date,
+                            protocol_text,
+                            extract_grounding_sources(protocol_response),
+                        )
+                    )
+                elif protocol_warning is None:
+                    protocol_warning = "プロトコールの検索結果を取得できなかったため、追記しませんでした。"
+
             generated_at = datetime.datetime.now(JAPAN_TIMEZONE)
             is_reevaluation_output = bool(patient_change)
             # 画面操作による再実行で結果が消えないよう、session_stateへ保持する
@@ -1616,6 +1751,7 @@ with tab_consider:
                 "output_too_long": output_too_long,
                 "output_length": len(response_text.strip()),
                 "translation_warning": translation_warning,
+                "protocol_warning": protocol_warning,
             }
             # 自動保存は生成した直後の1回だけ行う
             st.session_state[PENDING_AUTO_DOWNLOAD_STATE_KEY] = True
@@ -1644,6 +1780,8 @@ with tab_consider:
         st.text_area("Copy & Paste", generation_result["display_text"], height=600)
         if generation_result["translation_warning"]:
             st.warning(generation_result["translation_warning"])
+        if generation_result.get("protocol_warning"):
+            st.warning(generation_result["protocol_warning"])
 
         st.download_button(
             "💾 テキストで保存",
