@@ -58,9 +58,9 @@ from pt_app_utils import TUG_REFERENCE_CUTOFF_SECONDS
 from pt_app_utils import validate_ai_output
 
 # アプリのバージョン情報
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 APP_UPDATED_DATE = "2026年12月7日"
-APP_UPDATE_SUMMARY = "出力品質の改善（記載ルール・MMT5の集約・ADLと観察所見の分離・日付確認）"
+APP_UPDATE_SUMMARY = "計画書更新タブを⑨（別枠）へ移動・出力品質の改善"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -458,7 +458,7 @@ st.header(f"【{joint}】の評価入力")
 
 # 入力項目が多いため、診療の合間でも目的の欄にすぐ移動できるようタブで区切る
 # （タブを切り替えても入力内容は保持される）
-tab_pain, tab_rom, tab_strength, tab_balance, tab_sensory, tab_adl, tab_info, tab_plan_update, tab_consider = st.tabs(
+tab_pain, tab_rom, tab_strength, tab_balance, tab_sensory, tab_adl, tab_info, tab_consider, tab_plan_update = st.tabs(
     [
         "① 疼痛",
         "② ROM＆弛緩性",
@@ -467,8 +467,8 @@ tab_pain, tab_rom, tab_strength, tab_balance, tab_sensory, tab_adl, tab_info, ta
         "⑤ 感覚・テスト",
         "⑥ 動作・ADL",
         "⑦ 情報",
-        "⑧ 計画書更新",
-        "⑨ 考察・生成",
+        "⑧ 考察・生成",
+        "⑨ 計画書更新",
     ]
 )
 
@@ -1087,7 +1087,7 @@ with tab_info:
         placeholder="例：看護師より、夜間に不眠の訴えあり。",
     )
     st.divider()
-    st.info("初回評価なら「⑨ 考察・生成」へ、毎月の計画書更新なら「⑧ 計画書更新」へ進んでください。")
+    st.info("入力できたら、上の「⑧ 考察・生成」タブへ進んでください。毎月の計画書更新のときは、先に「⑨ 計画書更新」へ入力してください。")
 
 with tab_plan_update:
     # 毎月の計画書更新（再評価）用。入力がある場合だけ計画書更新モードで生成する
@@ -1104,11 +1104,11 @@ with tab_plan_update:
     )
     if patient_change.strip():
         st.success("計画書更新モードで生成します。")
-    st.info("入力できたら、上の「⑨ 考察・生成」タブへ進んでください。")
+    st.info("入力できたら、上の「⑧ 考察・生成」タブに戻って生成してください。")
 
 with tab_consider:
     if patient_change.strip():
-        st.info("🔄 計画書更新モードです（⑧に入力があります）。初回評価を作る場合は⑧を空欄にしてください。")
+        st.info("🔄 計画書更新モードです（⑨に入力があります）。初回評価を作る場合は⑨を空欄にしてください。")
     # 補足評価とPT推論は分けて入力し、Geminiへはそれぞれの見出しをつけて送る
     st.subheader("📝 補足評価")
     supplementary_evaluation = st.text_area(
