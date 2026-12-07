@@ -12,6 +12,9 @@ from pt_app_utils import classify_gemini_error
 from pt_app_utils import build_balance_assessment_lines
 from pt_app_utils import build_plan_translation_prompt
 from pt_app_utils import build_pt_free_text
+from pt_app_utils import build_output_quality_instruction
+from pt_app_utils import find_instruction_leftovers
+from pt_app_utils import split_check_items
 from pt_app_utils import build_protocol_prompt
 from pt_app_utils import build_protocol_section
 from pt_app_utils import extract_grounding_sources
@@ -55,9 +58,9 @@ from pt_app_utils import TUG_REFERENCE_CUTOFF_SECONDS
 from pt_app_utils import validate_ai_output
 
 # アプリのバージョン情報
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 APP_UPDATED_DATE = "2026年12月7日"
-APP_UPDATE_SUMMARY = "ROM・MMTの表形式出力・プロトコール検索・計画書更新タブ・タブ再編成・後継SDKへ移行"
+APP_UPDATE_SUMMARY = "出力品質の改善（記載ルール・MMT5の集約・ADLと観察所見の分離・日付確認）"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -413,8 +416,8 @@ with st.sidebar:
     )
     st.caption("職業欄には会社名・学校名などは書かず、職種や仕事内容だけを入力してください。")
 
-    onset_date = st.date_input("発症日", datetime.date.today())
-    rehab_start_date = st.date_input("リハ開始日", datetime.date.today())
+    onset_date = st.date_input("発症日", datetime.datetime.now(JAPAN_TIMEZONE).date())
+    rehab_start_date = st.date_input("リハ開始日", datetime.datetime.now(JAPAN_TIMEZONE).date())
     st.caption(
         "発症日・リハ開始日の初期値は今日です。期限計算に使うため、必ず確認してください。\n\n"
         f"標準算定期限：{(onset_date + datetime.timedelta(days=149)).strftime('%Y/%m/%d')}"
@@ -1153,7 +1156,7 @@ with tab_consider:
     with protocol_date_column:
         protocol_base_date = st.date_input(
             "基準日",
-            datetime.date.today(),
+            datetime.datetime.now(JAPAN_TIMEZONE).date(),
             key="protocol_base_date",
             help="この日の時点で公開されている情報だけを使うよう指示します。",
         )
@@ -1243,6 +1246,7 @@ rom_table_lines = build_text_table(["項目", "右", "左"], rom_bilateral_rows)
 
 mmt_bilateral_rows = []
 mmt_median_rows = []
+mmt_normal_items = []
 for item in JOINT_CONFIG[joint]["mmt"]:
     if mmt_results.get("正中", {}).get(item) is not None:
         mmt_median_rows.append([item, mmt_results["正中"][item]])
@@ -1250,6 +1254,10 @@ for item in JOINT_CONFIG[joint]["mmt"]:
     right_grade = mmt_results.get("右", {}).get(item)
     left_grade = mmt_results.get("左", {}).get(item)
     if right_grade is None and left_grade is None:
+        continue
+    # 左右ともMMT5（比較記号なし）の筋は、低下所見が埋もれないよう表の下に1行でまとめる
+    if right_grade == "5" and left_grade == "5" and not mmt_comparisons.get(item):
+        mmt_normal_items.append(item)
         continue
     row = [item, right_grade or "－"]
     if mmt_comparison_used:
@@ -1260,6 +1268,8 @@ for item in JOINT_CONFIG[joint]["mmt"]:
 mmt_table_lines = build_text_table(
     ["筋", "右", "比較", "左"] if mmt_comparison_used else ["筋", "右", "左"], mmt_bilateral_rows
 ) + build_text_table(["筋", "MMT"], mmt_median_rows)
+if mmt_normal_items:
+    mmt_table_lines.append(f"　その他（左右ともMMT5）：{'、'.join(mmt_normal_items)}")
 
 # Gemini送信内容の要約プレビュー
 preview_rom_items = rom_prompt_items
@@ -1270,11 +1280,17 @@ preview_special_items = [
     for test, is_positive in special_results[s].items()
     if is_positive
 ]
-preview_adl_items = [
-    f"{item}" if s == "正中" else f"{item}({s})"
+# チェック項目は「ADL制限（〜困難）」と「観察所見（姿勢・変形・歩行など）」に分けて送る
+checked_items_by_label = [
+    (item, f"{item}" if s == "正中" else f"{item}({s})")
     for s in sides_to_eval
     for item, is_limited in check_results[s].items()
     if is_limited
+]
+adl_item_names, observation_item_names = split_check_items([item for item, _ in checked_items_by_label])
+preview_adl_items = [label for item, label in checked_items_by_label if item in adl_item_names]
+preview_observation_items = [
+    label for item, label in checked_items_by_label if item in observation_item_names
 ]
 laxity_preview = "、".join(laxity_positive_items) if laxity_positive_items else "特記なし"
 laxity_prompt_result = "、".join(laxity_positive_items) if laxity_positive_items else "明らかな陽性所見なし"
@@ -1305,6 +1321,7 @@ with tab_consider:
 - **関節弛緩性**: {laxity_preview} / 合計{laxity_score:.1f}点
 {balance_preview_block}- **陽性テスト**: {summarize_items(preview_special_items)}
 - **ADL制限**: {summarize_items(preview_adl_items)} / 特記：{summarize_free_text(adl_notes)}
+- **観察所見（姿勢・変形・歩行など）**: {summarize_items(preview_observation_items)}
 - **問診**: {summarize_free_text(interview_notes)}
 - **医師より**: {summarize_free_text(doctor_notes)}
 - **MRI所見**: {summarize_free_text(mri_findings)}
@@ -1350,6 +1367,20 @@ with tab_consider:
             key=f"privacy_findings_reviewed_{build_privacy_review_key(privacy_scan_fields)}",
         )
 
+    # 発症日・リハ開始日の確認（初期値の今日のまま生成すると期限がずれるため）
+    today_in_japan = datetime.datetime.now(JAPAN_TIMEZONE).date()
+    date_order_invalid = rehab_start_date < onset_date
+    if date_order_invalid:
+        st.error("リハ開始日が発症日より前になっています。サイドバーの日付を確認してください。")
+    dates_left_as_today = onset_date == today_in_japan or rehab_start_date == today_in_japan
+    dates_confirmed = True
+    if dates_left_as_today and not date_order_invalid:
+        dates_confirmed = st.checkbox(
+            "発症日またはリハ開始日が今日になっています。今日で正しいことを確認しました"
+            "（標準算定期限・リハビリ期限の計算に使います）",
+            key="dates_confirmed",
+        )
+
     # Gemini送信前の個人情報確認
     privacy_confirmed = st.checkbox(
         "Geminiへ送信する内容に、患者氏名・住所・電話番号・生年月日などの"
@@ -1370,6 +1401,10 @@ with tab_consider:
         st.session_state.pop(GENERATION_RESULT_STATE_KEY, None)
         if not diagnosis.strip():
             st.error("病名が未入力です。サイドバーの「病名を入力（必須）」に入力してください。")
+        elif date_order_invalid:
+            st.error("リハ開始日が発症日より前になっています。サイドバーの日付を確認してください。")
+        elif not dates_confirmed:
+            st.warning("発症日・リハ開始日が今日のままです。正しい日付を入力するか、今日で正しければ確認のチェックを入れてください。")
         elif privacy_findings and not privacy_findings_reviewed:
             st.warning(
                 "個人情報の可能性がある文字列を検知しました。内容を確認し、"
@@ -1397,7 +1432,8 @@ with tab_consider:
             special_pos = [f"{k}" if s == "正中" else f"{k}({s})" for s in sides_to_eval for k, v in special_results[s].items() if v]
             check_pos = [f"{k}" if s == "正中" else f"{k}({s})" for s in sides_to_eval for k, v in check_results[s].items() if v]
             sensory_pos = [f"{k}" if s == "正中" else f"{k}({s})" for s in sides_to_eval for k, v in sensory_results[s].items() if v]
-            adl_str = "、".join(check_pos) if check_pos else "特記なし"
+            adl_str = "、".join(preview_adl_items) if preview_adl_items else "特記なし"
+            observation_str = "、".join(preview_observation_items) if preview_observation_items else "特記なし"
             if adl_notes: adl_str += f" / 特記：{adl_notes}"
 
             motion_prompt_line = ""
@@ -1466,6 +1502,7 @@ with tab_consider:
 ・感覚異常：{"、".join(sensory_pos) if sensory_pos else "特記なし"}
 ・陽性テスト：{"、".join(special_pos) if special_pos else "特記なし"}
 ・動作/制限(ADL)：{adl_str}
+・観察所見（姿勢・変形・歩行など。ADLではない）：{observation_str}
 """
             if normalized_pt_observation:
                 common_data += (
@@ -1527,6 +1564,7 @@ with tab_consider:
 {balance_reevaluation_instruction}
 {occupation_instruction}
 {pt_goal_block}
+{build_output_quality_instruction(is_reevaluation=True)}
 {build_pt_free_text_instruction(is_reevaluation=True)}
 今回は「計画書の更新」です。以下の【11項目】のみを出力してください。挨拶や前置きは不要です。文章中での強調記号（カッコやアスタリスク等）は一切使用しないでください（指定した項目名のみ【】を使用可）。
 ・【疼痛について】（20文字以内。変化の経過を踏まえて記載）
@@ -1560,6 +1598,7 @@ with tab_consider:
 {balance_interpretation_instruction}
 {occupation_instruction}
 {pt_goal_block}
+{build_output_quality_instruction(is_reevaluation=False)}
 {build_pt_free_text_instruction(is_reevaluation=False)}
 以下の構成と文字数制限を必ず遵守して出力してください。挨拶や前置きは不要です。いきなり【電子カルテ用】から出力してください。文章中での強調記号（カッコやアスタリスク等）は一切使用しないでください（指定した項目名のみ【】を使用可）。ただし、電子カルテ用の筋力項目では、筋名に付記した髄節レベルの括弧表記（例：棘上筋（C5-C6））をそのまま使用してください。
 【電子カルテ用】
@@ -1644,6 +1683,13 @@ with tab_consider:
                 require_balance=balance_measured and not bool(patient_change),
                 has_pt_free_text=bool(normalized_pt_observation),
             )
+
+            # 「（100文字以内）」などの指示文が出力に残っていないか確認する
+            instruction_leftovers = find_instruction_leftovers(response_text)
+            if instruction_leftovers:
+                missing_items = list(missing_items) + [
+                    f"指示文の残り（{'、'.join(instruction_leftovers[:3])}）"
+                ]
 
             display_text = response_text
             translation_warning = None
