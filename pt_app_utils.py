@@ -1254,3 +1254,153 @@ def split_check_items(items):
     adl_items = [item for item in items if "困難" in item]
     observation_items = [item for item in items if "困難" not in item]
     return adl_items, observation_items
+
+
+# --- Geminiモデルの自動切り替え ---
+# 無料キーでも使えるFlash系を新しい順に試す。モデル名の廃止・名称変更や、
+# モデルごとの無料枠の上限に当たったときは、次の候補へ自動で切り替える。
+# （2026年12月時点の料金ページ・廃止予定ページをもとに作成。変わりうるので定期的に確認）
+PREFERRED_GEMINI_MODELS = (
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+)
+# 検索グラウンディング（プロトコール検索）用。無料枠で検索が使えると確認できた2.5 Flashを先頭にする
+PREFERRED_SEARCH_MODELS = ("gemini-2.5-flash", "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-2.5-flash-lite")
+_EXCLUDED_MODEL_WORDS = ("image", "tts", "live", "audio", "embedding", "computer-use", "robotics", "pro")
+
+
+def order_candidate_models(available_model_names, preferred=PREFERRED_GEMINI_MODELS, first=None):
+    """このキーで使えるモデル一覧から、試す順番の候補リストを作る。
+
+    available_model_names が空（一覧を取得できなかった）なら preferred をそのまま使う。
+    first を指定すると、それを先頭にする（手動でモデルを選んだ場合）。
+    """
+    names = [str(name).split("/")[-1] for name in (available_model_names or [])]
+    if names:
+        ordered = [model for model in preferred if model in names]
+        # 候補表にない新しいFlash系モデルも後ろに足す（例：将来の名称変更）
+        ordered += sorted(
+            name
+            for name in names
+            if "flash" in name
+            and name not in ordered
+            and not any(word in name for word in _EXCLUDED_MODEL_WORDS)
+        )
+    else:
+        ordered = list(preferred)
+    if first:
+        ordered = [first] + [model for model in ordered if model != first]
+    return ordered
+
+
+def should_try_next_model(error):
+    """このエラーなら別のモデルで再試行する価値があるか（モデル不在・利用不可・上限超過）。"""
+    level, _ = classify_gemini_error(error)
+    signature = f"{type(error).__name__} {error}".lower()
+    if "api key not valid" in signature or "api_key_invalid" in signature:
+        return False
+    if any(marker in signature for marker in ("404", "not found", "notfound", "is not supported", "not available", "invalidargument", "invalid_argument", "400", "failed_precondition", "403", "permission")):
+        return True
+    if any(marker in signature for marker in ("429", "resource_exhausted", "resourceexhausted", "quota", "rate limit")):
+        return True
+    return False
+
+
+_SECRET_PATTERN = re.compile(r"(key=|api[_-]?key[\"']?\s*[:=]\s*[\"']?)[A-Za-z0-9_\-]{8,}", re.IGNORECASE)
+
+
+def summarize_gemini_error_detail(error, limit=180):
+    """画面に出すエラーの詳細（HTTPコードと短い説明）。APIキーらしき文字列は伏せる。"""
+    code = getattr(error, "code", None)
+    status = getattr(error, "status", None)
+    message = getattr(error, "message", None) or str(error)
+    text = " ".join(str(part) for part in (code, status, message) if part)
+    text = _SECRET_PATTERN.sub(r"\1***", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def generate_with_fallback(client, models, contents, config=None):
+    """候補モデルを順に試し、(レスポンス, 使ったモデル, 失敗の記録) を返す。
+
+    すべて失敗したら最後のエラーを投げる。失敗の記録は [(モデル名, エラー詳細), ...]。
+    """
+    failures = []
+    last_error = None
+    for model in models:
+        try:
+            kwargs = {"model": model, "contents": contents}
+            if config is not None:
+                kwargs["config"] = config
+            return client.models.generate_content(**kwargs), model, failures
+        except Exception as error:  # モデルごとの失敗を記録して次へ
+            last_error = error
+            failures.append((model, summarize_gemini_error_detail(error)))
+            if not should_try_next_model(error):
+                break
+    if last_error is None:
+        raise RuntimeError("試せるGeminiモデルがありません。")
+    last_error.model_failures = failures
+    raise last_error
+
+
+def list_generate_models(client):
+    """このAPIキーで generateContent が使えるモデル名の一覧。取得できなければ空リスト。"""
+    try:
+        names = []
+        for model in client.models.list():
+            actions = getattr(model, "supported_actions", None) or []
+            if actions and "generateContent" not in actions:
+                continue
+            name = getattr(model, "name", "")
+            if name:
+                names.append(name.split("/")[-1])
+        return names
+    except Exception:
+        return []
+
+
+# --- 有料キー向け：Pro系（高性能）モデルを優先する ---
+# 有料キーでは上位モデルを先に試し、使えなければFlash系へ自動で下がる。
+# 候補表にないPro系も、このキーで使えれば新しい版から順に足す（名称変更への備え）。
+PREFERRED_PRO_MODELS = (
+    "gemini-3.5-pro",
+    "gemini-3.1-pro-preview",
+    "gemini-3-pro-preview",
+    "gemini-2.5-pro",
+)
+_PRO_EXCLUDED_WORDS = ("image", "tts", "live", "audio", "embedding", "computer-use", "robotics")
+
+
+def _model_version(name):
+    """モデル名から版数を取り出す（例：gemini-3.5-pro → 3.5）。取れなければ0。"""
+    match = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+    return float(match.group(1)) if match else 0.0
+
+
+def order_paid_candidate_models(available_model_names, first=None):
+    """有料キー用の候補：Pro系（新しい順）→ 無料キー用のFlash系の順。"""
+    names = [str(name).split("/")[-1] for name in (available_model_names or [])]
+    if names:
+        pro = [model for model in PREFERRED_PRO_MODELS if model in names]
+        extra = [
+            name
+            for name in names
+            if "-pro" in name
+            and name not in pro
+            and not any(word in name for word in _PRO_EXCLUDED_WORDS)
+        ]
+        # 新しい版を先に、同じ版なら正式版（previewなし）を先に
+        extra.sort(key=lambda name: (-_model_version(name), "preview" in name, name))
+        pro += extra
+    else:
+        pro = list(PREFERRED_PRO_MODELS)
+    ordered = pro + [model for model in order_candidate_models(names) if model not in pro]
+    if first:
+        ordered = [first] + [model for model in ordered if model != first]
+    return ordered
