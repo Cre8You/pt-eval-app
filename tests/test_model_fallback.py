@@ -1,0 +1,82 @@
+import unittest
+from types import SimpleNamespace
+
+from pt_app_utils import generate_with_fallback
+from pt_app_utils import order_candidate_models
+from pt_app_utils import should_try_next_model
+from pt_app_utils import summarize_gemini_error_detail
+
+
+class ApiError(Exception):
+    def __init__(self, code, status, message):
+        super().__init__(f"{code} {status}. {message}")
+        self.code = code
+        self.status = status
+        self.message = message
+
+
+class _Models:
+    def __init__(self, behavior):
+        self.behavior = behavior
+        self.tried = []
+
+    def generate_content(self, model, contents, config=None):
+        self.tried.append(model)
+        result = self.behavior.get(model)
+        if isinstance(result, Exception):
+            raise result
+        return SimpleNamespace(text=result)
+
+
+class ModelFallbackTest(unittest.TestCase):
+    def test_orders_available_models(self):
+        available = ["models/gemini-2.5-flash", "models/gemini-3-flash-preview", "models/gemini-2.5-flash-image", "models/gemini-9-flash"]
+        self.assertEqual(
+            order_candidate_models(available),
+            ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-9-flash"],
+        )
+
+    def test_uses_preferred_list_when_listing_fails(self):
+        self.assertEqual(order_candidate_models([])[0], "gemini-3.6-flash")
+
+    def test_manual_choice_goes_first(self):
+        self.assertEqual(order_candidate_models(["gemini-2.5-flash", "gemini-3-flash-preview"], first="gemini-2.5-flash")[0], "gemini-2.5-flash")
+
+    def test_falls_back_on_not_found_and_quota(self):
+        models = _Models({
+            "a": ApiError(404, "NOT_FOUND", "models/a is not found"),
+            "b": ApiError(429, "RESOURCE_EXHAUSTED", "Quota exceeded"),
+            "c": "ok",
+        })
+        response, used, failures = generate_with_fallback(SimpleNamespace(models=models), ["a", "b", "c"], "hi")
+        self.assertEqual((response.text, used), ("ok", "c"))
+        self.assertEqual([m for m, _ in failures], ["a", "b"])
+
+    def test_stops_on_invalid_key(self):
+        models = _Models({"a": ApiError(400, "INVALID_ARGUMENT", "API key not valid."), "b": "ok"})
+        with self.assertRaises(ApiError):
+            generate_with_fallback(SimpleNamespace(models=models), ["a", "b"], "hi")
+        self.assertEqual(models.tried, ["a"])
+
+    def test_network_error_is_not_retried(self):
+        self.assertFalse(should_try_next_model(TimeoutError("timed out")))
+
+    def test_error_detail_hides_key(self):
+        detail = summarize_gemini_error_detail(ApiError(400, "INVALID_ARGUMENT", "bad request key=AIzaSyABCDEFGHIJKLMN"))
+        self.assertIn("400", detail)
+        self.assertNotIn("AIzaSyABCDEFGHIJKLMN", detail)
+
+    def test_paid_key_tries_pro_first_then_flash(self):
+        from pt_app_utils import order_paid_candidate_models
+        available = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-9.9-pro-preview", "gemini-3.5-flash", "gemini-2.5-pro-preview-tts"]
+        ordered = order_paid_candidate_models(available)
+        self.assertEqual(ordered[:2], ["gemini-2.5-pro", "gemini-9.9-pro-preview"])
+        self.assertNotIn("gemini-2.5-pro-preview-tts", ordered)
+        self.assertEqual(ordered[2:], ["gemini-3.5-flash", "gemini-2.5-flash"])
+
+    def test_free_key_never_uses_pro(self):
+        self.assertNotIn("gemini-2.5-pro", order_candidate_models(["gemini-2.5-pro", "gemini-2.5-flash"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

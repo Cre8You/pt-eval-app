@@ -18,7 +18,12 @@ from pt_app_utils import split_check_items
 from pt_app_utils import build_protocol_prompt
 from pt_app_utils import build_protocol_section
 from pt_app_utils import extract_grounding_sources
-from pt_app_utils import PROTOCOL_SEARCH_MODEL
+from pt_app_utils import PREFERRED_SEARCH_MODELS
+from pt_app_utils import order_candidate_models
+from pt_app_utils import order_paid_candidate_models
+from pt_app_utils import generate_with_fallback
+from pt_app_utils import list_generate_models
+from pt_app_utils import summarize_gemini_error_detail
 from pt_app_utils import build_text_table
 from pt_app_utils import format_rom_table_cell
 from pt_app_utils import insert_measurement_table
@@ -58,7 +63,7 @@ from pt_app_utils import TUG_REFERENCE_CUTOFF_SECONDS
 from pt_app_utils import validate_ai_output
 
 # アプリのバージョン情報
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
 APP_UPDATED_DATE = "2026年12月7日"
 APP_UPDATE_SUMMARY = "計画書更新タブを⑨（別枠）へ移動・出力品質の改善"
 
@@ -381,17 +386,27 @@ with st.sidebar:
     st.header("🔑 AI設定")
     gemini_key = st.text_input("Gemini APIキーを入力", type="password")
     
-    MODEL_OPTIONS = {
-        "gemini-3-flash-preview（最新鋭・プレビュー版）": "gemini-3-flash-preview",
-        "gemini-2.5-flash（安定の高性能モデル）": "gemini-2.5-flash"
+    # キーの種類でモデルの選び方を変える。どちらも「使えなければ次のモデルへ」自動で切り替わる
+    KEY_TYPE_OPTIONS = {
+        "無料キー（スタッフ用）": "free",
+        "有料キー（課金設定あり）": "paid",
     }
-    
+
     st.divider()
     st.header("🧠 モデル設定")
-    selected_label = st.selectbox("使用するAIモデル", list(MODEL_OPTIONS.keys()), index=0)
-    selected_model = MODEL_OPTIONS[selected_label]
-    
-    st.caption(f"現在の接続先: {selected_model}")
+    selected_label = st.radio("APIキーの種類", list(KEY_TYPE_OPTIONS.keys()), index=0)
+    key_type = KEY_TYPE_OPTIONS[selected_label]
+    if key_type == "paid":
+        st.caption("高性能なPro系モデルから順に試し、使えなければFlash系へ自動で切り替えます。")
+    else:
+        st.caption("無料枠で使えるFlash系モデルを新しい順に試し、使えなければ自動で切り替えます。")
+    with st.expander("モデルを指定する（上級者向け・通常は空欄）"):
+        manual_model = st.text_input(
+            "モデル名",
+            "",
+            placeholder="例：gemini-2.5-flash",
+            help="入力したモデルを最初に試し、使えなければ自動で他のモデルに切り替えます。",
+        ).strip()
             
     st.divider()
     st.header("📋 基本設定")
@@ -1162,7 +1177,7 @@ with tab_consider:
         )
     st.caption(
         "Google検索にはキーワードと基準日だけを使い、患者さんの評価データは送りません。"
-        f"検索は無料キーでも使える {PROTOCOL_SEARCH_MODEL} で行います（無料枠は1日あたりの回数に上限があります）。"
+        f"検索は無料キーでも使える {PREFERRED_SEARCH_MODELS[0]} を優先して行います（無料枠は1日あたりの回数に上限があります）。"
     )
 
     # 既存の処理（プレビュー・個人情報チェック・指示文）は1つの自由記載として扱う
@@ -1634,13 +1649,18 @@ with tab_consider:
 ・【機能障害に対する具体的な対応方針】（200文字以内、簡潔な「です・ます調」。適宜改行を入れること。ただし、空行（空白の行）は絶対に作らず、行を詰めて出力すること）
 """
             try:
-                with st.spinner(f"Gemini（{selected_label}）がカルテ・計画書を作成中です..."):
+                with st.spinner("Geminiがカルテ・計画書を作成中です..."):
                     # google-genai（後継SDK）で呼び出す。旧SDK google-generativeai はサポート終了
                     # ※Clientは変数に保持すること（使い捨てにすると途中で閉じられて通信できなくなる）
                     gemini_client = genai.Client(api_key=gemini_key)
-                    response = gemini_client.models.generate_content(
-                        model=selected_model,
-                        contents=prompt,
+                    # このキーで使えるモデルを確認し、キーの種類に合った順で試す
+                    available_models = list_generate_models(gemini_client)
+                    if key_type == "paid":
+                        candidate_models = order_paid_candidate_models(available_models, first=manual_model or None)
+                    else:
+                        candidate_models = order_candidate_models(available_models, first=manual_model or None)
+                    response, used_model, model_failures = generate_with_fallback(
+                        gemini_client, candidate_models, prompt
                     )
             except Exception as error:
                 message_level, safe_message = classify_gemini_error(error)
@@ -1648,6 +1668,12 @@ with tab_consider:
                     st.warning(safe_message)
                 else:
                     st.error(safe_message)
+                # 原因を特定できるよう、モデルごとの失敗内容を表示（APIキーは伏せ字）
+                failure_lines = [
+                    f"- {model}：{detail}" for model, detail in getattr(error, "model_failures", [])
+                ] or [f"- {summarize_gemini_error_detail(error)}"]
+                with st.expander("エラーの詳細（管理者向け）"):
+                    st.markdown("\n".join(failure_lines))
                 st.stop()
 
             try:
@@ -1708,7 +1734,7 @@ with tab_consider:
                     try:
                         with st.spinner(f"計画書を{translation_language_label}へ翻訳中です..."):
                             translation_response = gemini_client.models.generate_content(
-                                model=selected_model,
+                                model=used_model,
                                 contents=translation_prompt,
                             )
                     except Exception as error:
@@ -1751,9 +1777,11 @@ with tab_consider:
             if protocol_keyword.strip():
                 try:
                     with st.spinner(f"「{protocol_keyword.strip()}」のプロトコールを検索中です..."):
-                        protocol_response = gemini_client.models.generate_content(
-                            model=PROTOCOL_SEARCH_MODEL,
-                            contents=build_protocol_prompt(protocol_keyword, protocol_base_date),
+                        # 検索つきで使えるモデルを順に試す（無料枠で検索できるモデルが先頭）
+                        protocol_response, _, _ = generate_with_fallback(
+                            gemini_client,
+                            order_candidate_models(available_models, preferred=PREFERRED_SEARCH_MODELS),
+                            build_protocol_prompt(protocol_keyword, protocol_base_date),
                             config=genai_types.GenerateContentConfig(
                                 tools=[genai_types.Tool(google_search=genai_types.GoogleSearch())]
                             ),
@@ -1798,6 +1826,8 @@ with tab_consider:
                 "output_length": len(response_text.strip()),
                 "translation_warning": translation_warning,
                 "protocol_warning": protocol_warning,
+                "used_model": used_model,
+                "model_failures": model_failures,
             }
             # 自動保存は生成した直後の1回だけ行う
             st.session_state[PENDING_AUTO_DOWNLOAD_STATE_KEY] = True
@@ -1813,6 +1843,9 @@ with tab_consider:
             "直前に生成した結果を表示しています。入力内容を変更した場合は、"
             "もう一度「生成開始」を押してください。"
         )
+        if generation_result.get("used_model"):
+            switched_note = "（使えなかったモデルを飛ばして自動で切り替えました）" if generation_result.get("model_failures") else ""
+            st.caption(f"使用したAIモデル：{generation_result['used_model']}{switched_note}")
         if generation_result["missing_items"]:
             st.warning(
                 "AI出力に不足または形式上の確認が必要な項目があります。"
