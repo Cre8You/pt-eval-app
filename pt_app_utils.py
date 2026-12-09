@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import time
 
 
 ROM_REFERENCE_VALUES = {
@@ -1326,24 +1327,62 @@ def summarize_gemini_error_detail(error, limit=180):
     return text[:limit] + ("…" if len(text) > limit else "")
 
 
-def generate_with_fallback(client, models, contents, config=None):
+def build_thinking_settings(model):
+    """Flash系モデルの「考える量」を抑える設定（ThinkingConfigの引数）。対象外は None。
+
+    Gemini 3系以降のFlashは初期設定でじっくり考えるため、長い入力だと1分以上かかることがある。
+    カルテ・計画書の下書きには深い推論は不要なので、速さを優先して控えめにする。
+    Pro系（有料キーで選ぶ高性能モデル）は品質を優先して初期設定のままにする。
+    """
+    name = str(model).lower()
+    if "flash" not in name or "-pro" in name:
+        return None
+    if "flash-lite" in name and name.startswith("gemini-2"):
+        return None  # 2.5 Flash-Liteは初期設定で考えない
+    if name.startswith("gemini-2.5-flash"):
+        return {"thinking_budget": 512}  # 2.5系は上限トークン数で指定
+    if re.match(r"gemini-([3-9]|\d{2})", name):
+        return {"thinking_level": "LOW"}  # 3系以降は段階で指定
+    return None
+
+
+def _config_with_thinking(base_config, thinking):
+    """元の設定（検索ツールなど）を残したまま、考える量の設定を加えたコピーを返す。"""
+    from google.genai import types as genai_types
+
+    config = base_config.model_copy() if base_config is not None else genai_types.GenerateContentConfig()
+    config.thinking_config = genai_types.ThinkingConfig(**thinking)
+    return config
+
+
+def generate_with_fallback(client, models, contents, config=None, fast=True):
     """候補モデルを順に試し、(レスポンス, 使ったモデル, 失敗の記録) を返す。
 
+    fast=True ならFlash系の考える量を抑えて速く返す。その設定が使えないモデルでは設定なしで1回やり直す。
     すべて失敗したら最後のエラーを投げる。失敗の記録は [(モデル名, エラー詳細), ...]。
     """
     failures = []
     last_error = None
     for model in models:
-        try:
-            kwargs = {"model": model, "contents": contents}
-            if config is not None:
-                kwargs["config"] = config
-            return client.models.generate_content(**kwargs), model, failures
-        except Exception as error:  # モデルごとの失敗を記録して次へ
-            last_error = error
-            failures.append((model, summarize_gemini_error_detail(error)))
-            if not should_try_next_model(error):
+        thinking = build_thinking_settings(model) if fast else None
+        attempts = [_config_with_thinking(config, thinking), config] if thinking else [config]
+        for attempt_index, attempt_config in enumerate(attempts):
+            started = time.monotonic()
+            try:
+                kwargs = {"model": model, "contents": contents}
+                if attempt_config is not None:
+                    kwargs["config"] = attempt_config
+                return client.models.generate_content(**kwargs), model, failures
+            except Exception as error:  # モデルごとの失敗を記録して次へ
+                last_error = error
+                elapsed = time.monotonic() - started
+                failures.append((model, f"{summarize_gemini_error_detail(error)}（{elapsed:.0f}秒）"))
+                # 考える量の設定が原因らしい400なら、同じモデルを設定なしでもう一度試す
+                if attempt_index == 0 and len(attempts) > 1 and "thinking" in str(error).lower():
+                    continue
                 break
+        if not should_try_next_model(last_error):
+            break
     if last_error is None:
         raise RuntimeError("試せるGeminiモデルがありません。")
     last_error.model_failures = failures
