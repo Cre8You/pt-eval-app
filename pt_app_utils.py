@@ -1,4 +1,5 @@
 import base64
+import datetime
 import hashlib
 import json
 import math
@@ -1404,3 +1405,103 @@ def order_paid_candidate_models(available_model_names, first=None):
     if first:
         ordered = [first] + [model for model in ordered if model != first]
     return ordered
+
+
+# --- 入力内容のバックアップ（書き出し・読み込み） ---
+# エラーで生成できなかったときに入力をやり直さなくて済むよう、画面の入力内容をテキストファイルに保存し、
+# あとでサイドバーから読み込めるようにする。中身は先頭の注意書き（#で始まる行）＋JSON。
+INPUT_BACKUP_FORMAT = "pt-eval-input-backup"
+INPUT_BACKUP_FORMAT_VERSION = 1
+# 書き出さない（読み込みでも上書きしない）キー：確認チェック、ボタン、結果、設定など
+_BACKUP_EXCLUDED_KEYS = {"generation_result", "pending_auto_download", "auto_download_enabled", "backup_uploader", "backup_load_message"}
+_BACKUP_EXCLUDED_PREFIXES = ("privacy", "dates_confirmed", "btn_", "download_", "copy_paste_", "FormSubmitter", "_")
+_BACKUP_MAX_TEXT_LENGTH = 20000
+
+
+def is_backup_target_key(key):
+    """入力のバックアップ対象にするsession_stateのキーか。"""
+    key = str(key)
+    return key not in _BACKUP_EXCLUDED_KEYS and not key.startswith(_BACKUP_EXCLUDED_PREFIXES)
+
+
+def _encode_backup_value(value):
+    """JSONにできる形へ変換する。対象外の型は None を返す（書き出さない）。"""
+    if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
+        return {"v": value}
+    if isinstance(value, str):
+        return {"v": value[:_BACKUP_MAX_TEXT_LENGTH]}
+    if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
+        return {"date": value.isoformat()}
+    if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+        return {"list": list(value)}
+    return None
+
+
+def _decode_backup_value(encoded):
+    """_encode_backup_value の逆変換。形式が正しくなければ ValueError。"""
+    if not isinstance(encoded, dict) or len(encoded) != 1:
+        raise ValueError("値の形式が正しくありません。")
+    kind, value = next(iter(encoded.items()))
+    if kind == "v" and (value is None or isinstance(value, (bool, int, float, str))):
+        return value
+    if kind == "date" and isinstance(value, str):
+        return datetime.date.fromisoformat(value)
+    if kind == "list" and isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return value
+    raise ValueError("値の形式が正しくありません。")
+
+
+def build_input_backup_text(state, app_version, exported_at):
+    """session_stateの入力内容をバックアップ用テキストにする。"""
+    values = {}
+    for key in sorted(str(key) for key in state.keys()):
+        if not is_backup_target_key(key):
+            continue
+        encoded = _encode_backup_value(state[key])
+        if encoded is not None:
+            values[key] = encoded
+    payload = {
+        "format": INPUT_BACKUP_FORMAT,
+        "format_version": INPUT_BACKUP_FORMAT_VERSION,
+        "app_version": app_version,
+        "exported_at": exported_at.strftime("%Y-%m-%d %H:%M"),
+        "values": values,
+    }
+    header = (
+        "# 理学療法評価AIアシスタント 入力内容バックアップ\n"
+        f"# 作成日時：{payload['exported_at']}（アプリ v{app_version}）\n"
+        "# 読み込み方法：アプリのサイドバー「保存した入力内容を読み込む」からこのファイルを選んでください。\n"
+        "# ※患者さんの評価内容が含まれます。院内のPCにだけ保存し、使い終わったら削除してください。\n"
+        "# ※この下の行は編集しないでください（読み込めなくなります）。\n"
+    )
+    return header + json.dumps(payload, ensure_ascii=False, indent=1)
+
+
+def parse_input_backup_text(text):
+    """バックアップ用テキストを読み、(入力内容のdict, アプリ版) を返す。読めなければ ValueError（日本語）。"""
+    body = "\n".join(line for line in str(text).splitlines() if not line.lstrip().startswith("#"))
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as error:
+        raise ValueError("ファイルの中身を読み取れませんでした。このアプリで保存したファイルか確認してください。") from error
+    if not isinstance(payload, dict) or payload.get("format") != INPUT_BACKUP_FORMAT:
+        raise ValueError("このアプリの入力バックアップファイルではありません。")
+    if payload.get("format_version") != INPUT_BACKUP_FORMAT_VERSION:
+        raise ValueError("対応していない形式のバックアップファイルです。アプリを最新にしてからお試しください。")
+    raw_values = payload.get("values")
+    if not isinstance(raw_values, dict):
+        raise ValueError("入力内容が見つかりませんでした。")
+    values = {}
+    for key, encoded in raw_values.items():
+        if not isinstance(key, str) or not is_backup_target_key(key):
+            continue  # 確認チェックやボタンなどは読み込まない
+        try:
+            values[key] = _decode_backup_value(encoded)
+        except ValueError:
+            continue  # 壊れた項目だけ飛ばす
+    return values, str(payload.get("app_version", ""))
+
+
+def build_input_backup_file_name(joint, exported_at):
+    """バックアップのファイル名（患者情報を含めない）。"""
+    return f"入力バックアップ_{joint}_{exported_at.strftime('%Y%m%d_%H%M')}.txt"
