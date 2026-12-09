@@ -77,6 +77,40 @@ class ModelFallbackTest(unittest.TestCase):
     def test_free_key_never_uses_pro(self):
         self.assertNotIn("gemini-2.5-pro", order_candidate_models(["gemini-2.5-pro", "gemini-2.5-flash"]))
 
+    def test_thinking_settings_by_model(self):
+        from pt_app_utils import build_thinking_settings
+        self.assertEqual(build_thinking_settings("gemini-3.6-flash"), {"thinking_level": "LOW"})
+        self.assertEqual(build_thinking_settings("gemini-3-flash-preview"), {"thinking_level": "LOW"})
+        self.assertEqual(build_thinking_settings("gemini-2.5-flash"), {"thinking_budget": 512})
+        self.assertIsNone(build_thinking_settings("gemini-2.5-flash-lite"))
+        self.assertIsNone(build_thinking_settings("gemini-2.5-pro"))
+
+    def test_fast_mode_sends_thinking_config(self):
+        seen = []
+
+        class Models:
+            def generate_content(self, model, contents, config=None):
+                seen.append(config)
+                return SimpleNamespace(text="ok")
+
+        generate_with_fallback(SimpleNamespace(models=Models()), ["gemini-3.6-flash"], "hi")
+        self.assertEqual(seen[0].thinking_config.thinking_level.value, "LOW")
+
+    def test_retries_same_model_without_thinking_when_rejected(self):
+        seen = []
+
+        class Models:
+            def generate_content(self, model, contents, config=None):
+                seen.append((model, config))
+                if config is not None:
+                    raise ApiError(400, "INVALID_ARGUMENT", "thinking_level is not supported for this model")
+                return SimpleNamespace(text="ok")
+
+        response, used, failures = generate_with_fallback(SimpleNamespace(models=Models()), ["gemini-3.6-flash", "gemini-2.5-flash"], "hi")
+        self.assertEqual(used, "gemini-3.6-flash")
+        self.assertEqual([m for m, _ in seen], ["gemini-3.6-flash", "gemini-3.6-flash"])
+        self.assertIsNone(seen[1][1])
+
 
 if __name__ == "__main__":
     unittest.main()

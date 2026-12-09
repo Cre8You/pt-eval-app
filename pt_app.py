@@ -3,6 +3,8 @@ import streamlit.components.v1 as components
 from google import genai
 from google.genai import types as genai_types
 import datetime
+import hashlib
+import time
 from zoneinfo import ZoneInfo
 
 from pt_app_utils import build_auto_download_html
@@ -69,9 +71,9 @@ from pt_app_utils import TUG_REFERENCE_CUTOFF_SECONDS
 from pt_app_utils import validate_ai_output
 
 # アプリのバージョン情報
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.9.2"
 APP_UPDATED_DATE = "2026年12月9日"
-APP_UPDATE_SUMMARY = "⑨計画書更新タブに生成ボタン・入力内容の保存と読み込みに対応"
+APP_UPDATE_SUMMARY = "生成の高速化（Flash系の考える量を控えめに）・作成時間の表示"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -1805,14 +1807,21 @@ def render_generation_panel(panel):
                     # ※Clientは変数に保持すること（使い捨てにすると途中で閉じられて通信できなくなる）
                     gemini_client = genai.Client(api_key=gemini_key)
                     # このキーで使えるモデルを確認し、キーの種類に合った順で試す
-                    available_models = list_generate_models(gemini_client)
+                    # （一覧の取得は通信が発生するため、同じキーなら2回目以降は覚えておいた一覧を使う）
+                    model_cache_key = "_available_models_" + hashlib.sha256(gemini_key.encode("utf-8")).hexdigest()[:16]
+                    available_models = st.session_state.get(model_cache_key)
+                    if not available_models:
+                        available_models = list_generate_models(gemini_client)
+                        st.session_state[model_cache_key] = available_models
                     if key_type == "paid":
                         candidate_models = order_paid_candidate_models(available_models, first=manual_model or None)
                     else:
                         candidate_models = order_candidate_models(available_models, first=manual_model or None)
+                    generation_started = time.monotonic()
                     response, used_model, model_failures = generate_with_fallback(
                         gemini_client, candidate_models, prompt
                     )
+                    generation_seconds = time.monotonic() - generation_started
             except Exception as error:
                 message_level, safe_message = classify_gemini_error(error)
                 if message_level == "warning":
@@ -1884,9 +1893,8 @@ def render_generation_panel(panel):
                     )
                     try:
                         with st.spinner(f"計画書を{translation_language_label}へ翻訳中です..."):
-                            translation_response = gemini_client.models.generate_content(
-                                model=used_model,
-                                contents=translation_prompt,
+                            translation_response, _, _ = generate_with_fallback(
+                                gemini_client, [used_model], translation_prompt
                             )
                     except Exception as error:
                         _, safe_message = classify_gemini_error(error)
@@ -1979,6 +1987,7 @@ def render_generation_panel(panel):
                 "protocol_warning": protocol_warning,
                 "used_model": used_model,
                 "model_failures": model_failures,
+                "generation_seconds": generation_seconds,
             }
             # 自動保存は生成した直後の1回だけ行う
             st.session_state[PENDING_AUTO_DOWNLOAD_STATE_KEY] = True
@@ -1996,7 +2005,15 @@ def render_generation_panel(panel):
         )
         if generation_result.get("used_model"):
             switched_note = "（使えなかったモデルを飛ばして自動で切り替えました）" if generation_result.get("model_failures") else ""
-            st.caption(f"使用したAIモデル：{generation_result['used_model']}{switched_note}")
+            seconds_note = (
+                f"／作成時間：約{generation_result['generation_seconds']:.0f}秒"
+                if generation_result.get("generation_seconds") is not None
+                else ""
+            )
+            st.caption(f"使用したAIモデル：{generation_result['used_model']}{seconds_note}{switched_note}")
+            if generation_result.get("model_failures"):
+                with st.expander("飛ばしたモデルの詳細（管理者向け）"):
+                    st.markdown("\n".join(f"- {model}：{detail}" for model, detail in generation_result["model_failures"]))
         if generation_result["missing_items"]:
             st.warning(
                 "AI出力に不足または形式上の確認が必要な項目があります。"
