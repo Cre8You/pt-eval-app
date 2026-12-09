@@ -6,6 +6,12 @@ import datetime
 from zoneinfo import ZoneInfo
 
 from pt_app_utils import build_auto_download_html
+from pt_app_utils import build_input_backup_text
+from pt_app_utils import build_input_backup_file_name
+from pt_app_utils import parse_input_backup_text
+from pt_app_utils import is_backup_target_key
+from pt_app_utils import build_reset_value
+import copy
 from pt_app_utils import build_output_download_text
 from pt_app_utils import build_output_file_name
 from pt_app_utils import classify_gemini_error
@@ -63,9 +69,9 @@ from pt_app_utils import TUG_REFERENCE_CUTOFF_SECONDS
 from pt_app_utils import validate_ai_output
 
 # アプリのバージョン情報
-APP_VERSION = "1.8.2"
-APP_UPDATED_DATE = "2026年12月7日"
-APP_UPDATE_SUMMARY = "計画書更新タブを⑨（別枠）へ移動・出力品質の改善"
+APP_VERSION = "1.9.0"
+APP_UPDATED_DATE = "2026年12月9日"
+APP_UPDATE_SUMMARY = "⑨計画書更新タブに生成ボタン・入力内容の保存と読み込みに対応"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -361,6 +367,101 @@ PENDING_AUTO_DOWNLOAD_STATE_KEY = "pending_auto_download"
 JAPAN_TIMEZONE = ZoneInfo("Asia/Tokyo")
 
 
+BACKUP_UPLOADER_KEY = "backup_uploader"
+BACKUP_MESSAGE_STATE_KEY = "backup_load_message"
+# 入力欄の初期値（最初に表示されたときの値）を覚えておき、リセットで元に戻すために使う
+WIDGET_DEFAULTS_STATE_KEY = "_widget_defaults"
+BACKUP_LOADED_KEYS_STATE_KEY = "_backup_loaded_keys"
+RESET_CONFIRMING_STATE_KEY = "_reset_confirming"
+
+
+def restore_input_defaults():
+    """入力欄を初期値に戻す。
+
+    st.session_state.clear() だと画面側に古い入力が残るため、各入力欄のキーへ初期値を「代入」して画面にも反映させる。
+    """
+    defaults = st.session_state.get(WIDGET_DEFAULTS_STATE_KEY, {})
+    today = datetime.datetime.now(JAPAN_TIMEZONE).date()
+    for key in list(st.session_state.keys()):
+        key = str(key)
+        if key.startswith(("privacy", "dates_confirmed")):
+            st.session_state[key] = False  # 確認チェックは外す
+        elif key.startswith("copy_paste_"):
+            del st.session_state[key]
+        elif is_backup_target_key(key):
+            current_value = st.session_state[key]
+            if isinstance(current_value, datetime.date):
+                st.session_state[key] = today  # 日付は今日（日本時間）に戻す
+            elif key in defaults:
+                st.session_state[key] = copy.deepcopy(defaults[key])
+            else:
+                st.session_state[key] = build_reset_value(current_value, today)
+    for key in (GENERATION_RESULT_STATE_KEY, PENDING_AUTO_DOWNLOAD_STATE_KEY, BACKUP_LOADED_KEYS_STATE_KEY):
+        st.session_state.pop(key, None)
+
+
+def reset_input_data():
+    """「はい、リセットする」で実行（APIキーとモデル設定は残す）。"""
+    restore_input_defaults()
+    st.session_state[RESET_CONFIRMING_STATE_KEY] = False
+    st.session_state["_reset_message"] = "入力データをリセットしました。"
+
+
+def remember_input_defaults():
+    """画面の最後に呼び、初めて表示された入力欄の値を初期値として覚える（読み込んだ値は除く）。"""
+    defaults = st.session_state.setdefault(WIDGET_DEFAULTS_STATE_KEY, {})
+    loaded_keys = st.session_state.get(BACKUP_LOADED_KEYS_STATE_KEY, set())
+    for key in list(st.session_state.keys()):
+        key = str(key)
+        if is_backup_target_key(key) and key not in defaults and key not in loaded_keys:
+            defaults[key] = copy.deepcopy(st.session_state[key])
+
+
+def load_input_backup():
+    """サイドバーの「読み込む」ボタンで実行（コールバックは画面を作る前に動くため、入力欄を安全に書き換えられる）。"""
+    uploaded_file = st.session_state.get(BACKUP_UPLOADER_KEY)
+    if uploaded_file is None:
+        st.session_state[BACKUP_MESSAGE_STATE_KEY] = ("warning", "先に読み込むファイルを選んでください。")
+        return
+    try:
+        text = uploaded_file.getvalue().decode("utf-8-sig")
+        values, file_version = parse_input_backup_text(text)
+    except UnicodeDecodeError:
+        st.session_state[BACKUP_MESSAGE_STATE_KEY] = ("error", "文字コードを読み取れませんでした。このアプリで保存したファイルか確認してください。")
+        return
+    except ValueError as error:
+        st.session_state[BACKUP_MESSAGE_STATE_KEY] = ("error", str(error))
+        return
+    # 今の入力を初期値に戻してから、ファイルの内容に置き換える（チェックの外し忘れなどを残さないため）
+    restore_input_defaults()
+    for key, value in values.items():
+        st.session_state[key] = value
+    st.session_state[BACKUP_LOADED_KEYS_STATE_KEY] = set(values.keys())
+    message = f"入力内容を読み込みました（{len(values)}項目）。各タブの内容を確認してから生成してください。"
+    if file_version and file_version != APP_VERSION:
+        message += f"\n\n※別のバージョン（v{file_version}）で保存したファイルです。読み込めなかった項目がないか確認してください。"
+    st.session_state[BACKUP_MESSAGE_STATE_KEY] = ("success", message)
+
+
+def render_input_backup_download(panel, joint):
+    """⑧・⑨に置く「入力内容をファイルに保存」ボタン。エラーで生成できなかったときの控え用。"""
+    exported_at = datetime.datetime.now(JAPAN_TIMEZONE)
+    st.download_button(
+        "📄 入力内容をファイルに保存（エラー時の控え）",
+        data=build_input_backup_text(st.session_state, APP_VERSION, exported_at).encode("utf-8-sig"),
+        file_name=build_input_backup_file_name(joint, exported_at),
+        mime="text/plain",
+        on_click="ignore",
+        key=f"download_backup_{panel}",
+        use_container_width=True,
+        help="今の入力内容をテキストファイルで保存します。サイドバーの「保存した入力内容を読み込む」で元に戻せます。",
+    )
+    st.caption(
+        "保存したファイルには患者さんの評価内容が含まれます（APIキー・患者IDは含みません）。"
+        "院内のPCにだけ保存し、使い終わったら削除してください。"
+    )
+
+
 def render_auto_download(download_html):
     """Run the download script in the main page so the browser does not treat it as an iframe download."""
     try:
@@ -379,9 +480,39 @@ st.warning(
 
 # --- サイドバー ---
 with st.sidebar:
-    if st.button("🗑️ 入力データをリセット", use_container_width=True):
-        st.session_state.clear()
-        st.rerun()
+    # リセットは確認を1回はさむ（押し間違いで入力が消えないようにする）
+    if not st.session_state.get(RESET_CONFIRMING_STATE_KEY):
+        if st.button("🗑️ 入力データをリセット", use_container_width=True, key="btn_reset_start"):
+            st.session_state[RESET_CONFIRMING_STATE_KEY] = True
+            st.rerun()
+    else:
+        st.warning("入力した内容をすべて消します。よろしいですか？（APIキーとモデル設定は残ります）")
+        reset_yes_column, reset_no_column = st.columns(2)
+        with reset_yes_column:
+            st.button("はい、リセット", type="primary", use_container_width=True, key="btn_reset_yes", on_click=reset_input_data)
+        with reset_no_column:
+            if st.button("キャンセル", use_container_width=True, key="btn_reset_no"):
+                st.session_state[RESET_CONFIRMING_STATE_KEY] = False
+                st.rerun()
+    if st.session_state.get("_reset_message"):
+        st.success(st.session_state.pop("_reset_message"))
+
+    # 保存した入力内容の読み込み（ファイルを選んでからボタンを押す2段階にして、誤って上書きしないようにする）
+    with st.expander("📂 保存した入力内容を読み込む", expanded=bool(st.session_state.get(BACKUP_MESSAGE_STATE_KEY))):
+        st.file_uploader(
+            "⑧・⑨の「入力内容をファイルに保存」で保存したファイル（.txt）",
+            type=["txt"],
+            key=BACKUP_UPLOADER_KEY,
+        )
+        st.button(
+            "📥 この内容を読み込む（今の入力は上書きされます）",
+            key="btn_load_backup",
+            on_click=load_input_backup,
+            use_container_width=True,
+        )
+        backup_message = st.session_state.pop(BACKUP_MESSAGE_STATE_KEY, None)
+        if backup_message:
+            getattr(st, backup_message[0])(backup_message[1])
         
     st.header("🔑 AI設定")
     gemini_key = st.text_input("Gemini APIキーを入力", type="password")
@@ -411,17 +542,19 @@ with st.sidebar:
     st.divider()
     st.header("📋 基本設定")
     patient_id = st.text_input("患者ID", "000000")
-    joint = st.selectbox("評価する部位を選択", list(JOINT_CONFIG.keys()))
+    joint = st.selectbox("評価する部位を選択", list(JOINT_CONFIG.keys()), key="joint")
     diagnosis = st.text_input(
         "病名を入力（必須）",
         "",
         placeholder="例：腰椎椎間板ヘルニア",
+        key="diagnosis",
     )
     # 職業は目標設定や参加制限の検討に使う。Geminiへ送るため、勤務先名などは書かない
     occupation = st.text_input(
         "職業（任意）",
         "",
         placeholder="例：事務職（デスクワーク中心）",
+        key="occupation",
         help=(
             "職種や仕事内容がわかる程度で入力してください。"
             "例：事務職（デスクワーク中心）、建設業（重量物の運搬あり）、介護職、"
@@ -431,8 +564,11 @@ with st.sidebar:
     )
     st.caption("職業欄には会社名・学校名などは書かず、職種や仕事内容だけを入力してください。")
 
-    onset_date = st.date_input("発症日", datetime.datetime.now(JAPAN_TIMEZONE).date())
-    rehab_start_date = st.date_input("リハ開始日", datetime.datetime.now(JAPAN_TIMEZONE).date())
+    # 初期値は日本時間の今日（サーバーはUTCのため）。保存した入力を読み込めるよう、キーで管理する
+    st.session_state.setdefault("onset_date", datetime.datetime.now(JAPAN_TIMEZONE).date())
+    st.session_state.setdefault("rehab_start_date", datetime.datetime.now(JAPAN_TIMEZONE).date())
+    onset_date = st.date_input("発症日", key="onset_date")
+    rehab_start_date = st.date_input("リハ開始日", key="rehab_start_date")
     st.caption(
         "発症日・リハ開始日の初期値は今日です。期限計算に使うため、必ず確認してください。\n\n"
         f"標準算定期限：{(onset_date + datetime.timedelta(days=149)).strftime('%Y/%m/%d')}"
@@ -495,11 +631,11 @@ with tab_pain:
     # 💡【修正】この1行を復活させました！
     nrs_options = list(range(11))
 
-    with c_nrs1: nrs_rest = st.selectbox("安静時NRS", nrs_options, index=0)
-    with c_nrs2: nrs_night = st.selectbox("夜間時NRS", nrs_options, index=0)
-    with c_nrs3: nrs_move = st.selectbox("動作時NRS", nrs_options, index=0)
+    with c_nrs1: nrs_rest = st.selectbox("安静時NRS", nrs_options, index=0, key="nrs_rest")
+    with c_nrs2: nrs_night = st.selectbox("夜間時NRS", nrs_options, index=0, key="nrs_night")
+    with c_nrs3: nrs_move = st.selectbox("動作時NRS", nrs_options, index=0, key="nrs_move")
 
-    pain_notes = st.text_area("疼痛に関する特記事項（部位、性質、放散痛など）", height=80, placeholder="例：右L5領域から下腿外側にかけての放散痛あり。")
+    pain_notes = st.text_area("疼痛に関する特記事項（部位、性質、放散痛など）", height=80, placeholder="例：右L5領域から下腿外側にかけての放散痛あり。", key="pain_notes")
 
     st.divider()
 
@@ -1033,7 +1169,7 @@ with tab_adl:
         c_m1, c_m2, c_m3 = st.columns(3)
         with c_m1:
             st.write("『立ち上がり』")
-            motion_kito = st.checkbox("Knee-in Toe-out (KITO)")
+            motion_kito = st.checkbox("Knee-in Toe-out (KITO)", key="motion_kito")
         with c_m2:
             st.write("『片脚立位・右』")
             m_slr_pronation_r = st.checkbox("足部回内", key="m_slr_pronation_r")
@@ -1046,7 +1182,7 @@ with tab_adl:
             m_slr_post_l = st.checkbox("後方重心", key="m_slr_post_l")
             m_slr_toe_l = st.checkbox("足趾への荷重不足", key="m_slr_toe_l")
             m_slr_arch_l = st.checkbox("内側アーチの低下", key="m_slr_arch_l")
-        motion_walking = st.text_area("『歩行』に関する観察・特記事項", height=80, placeholder="例：歩行時に股関節伸展代償としての腰椎前弯増強が見られる。")
+        motion_walking = st.text_area("『歩行』に関する観察・特記事項", height=80, placeholder="例：歩行時に股関節伸展代償としての腰椎前弯増強が見られる。", key="motion_walking")
         st.divider()
 
     # --- ADL評価・観察項目 ---
@@ -1066,7 +1202,7 @@ with tab_adl:
         for i, chk in enumerate(JOINT_CONFIG[joint]["check"]):
             with c_ch[i % 3]:
                 check_results["正中"][chk] = st.checkbox(f"{chk}", key=f"ch_正中_{chk}")
-    adl_notes = st.text_area("ADLに関する特記事項（その他の詳細など）", height=80)
+    adl_notes = st.text_area("ADLに関する特記事項（その他の詳細など）", height=80, key="adl_notes")
 
     st.info("入力できたら、上の「⑦ 情報」タブへ進んでください。")
 
@@ -1102,7 +1238,7 @@ with tab_info:
         placeholder="例：看護師より、夜間に不眠の訴えあり。",
     )
     st.divider()
-    st.info("入力できたら、上の「⑧ 考察・生成」タブへ進んでください。毎月の計画書更新のときは、先に「⑨ 計画書更新」へ入力してください。")
+    st.info("入力できたら、上の「⑧ 考察・生成」タブへ進んでください。毎月の計画書更新のときは「⑨ 計画書更新」で入力・生成できます。")
 
 with tab_plan_update:
     # 毎月の計画書更新（再評価）用。入力がある場合だけ計画書更新モードで生成する
@@ -1118,8 +1254,7 @@ with tab_plan_update:
         placeholder="前回の計画書作成以降のカルテ内容を貼り付けてください。患者氏名などの個人情報は消してから貼り付けてください。",
     )
     if patient_change.strip():
-        st.success("計画書更新モードで生成します。")
-    st.info("入力できたら、上の「⑧ 考察・生成」タブに戻って生成してください。")
+        st.success("計画書更新モードで生成します。下の「生成開始」を押してください（⑧からも生成できます）。")
 
 with tab_consider:
     if patient_change.strip():
@@ -1323,8 +1458,17 @@ pt_free_text_preview = (
     summarize_free_text(pt_observation) if normalized_pt_observation else "入力なし"
 )
 
-with tab_consider:
-    with st.expander("📋 Geminiへ送信する内容の要約を確認", expanded=True):
+def render_generation_panel(panel):
+    """確認・生成・結果表示のまとまり。⑧（panel="consider"）と⑨（panel="plan"）の両方に置く。
+
+    同じ画面に2回置くため、ボタンやチェックのキーには panel をつけて重ならないようにする。
+    """
+    if panel == "plan":
+        st.divider()
+        if not patient_change.strip():
+            st.info("上の欄にカルテ内容を入力すると、ここで計画書更新を生成できます。初回評価は「⑧ 考察・生成」で生成してください。")
+            return
+    with st.expander("📋 Geminiへ送信する内容の要約を確認", expanded=(panel == "consider")):
         st.markdown(
             f"""
 - **病名 / 評価部位**: {diagnosis} / {joint}
@@ -1379,7 +1523,7 @@ with tab_consider:
         # 対象欄の文章が変わるたびにキーが変わり、確認チェックが外れる
         privacy_findings_reviewed = st.checkbox(
             "検知箇所を確認し、個人情報ではない（誤検知である）ことを確認しました",
-            key=f"privacy_findings_reviewed_{build_privacy_review_key(privacy_scan_fields)}",
+            key=f"privacy_findings_reviewed_{panel}_{build_privacy_review_key(privacy_scan_fields)}",
         )
 
     # 発症日・リハ開始日の確認（初期値の今日のまま生成すると期限がずれるため）
@@ -1393,13 +1537,14 @@ with tab_consider:
         dates_confirmed = st.checkbox(
             "発症日またはリハ開始日が今日になっています。今日で正しいことを確認しました"
             "（標準算定期限・リハビリ期限の計算に使います）",
-            key="dates_confirmed",
+            key=f"dates_confirmed_{panel}",
         )
 
     # Gemini送信前の個人情報確認
     privacy_confirmed = st.checkbox(
         "Geminiへ送信する内容に、患者氏名・住所・電話番号・生年月日などの"
-        "個人情報が含まれていないことを確認しました"
+        "個人情報が含まれていないことを確認しました",
+        key=f"privacy_confirmed_{panel}",
     )
 
     translation_language_label = st.selectbox(
@@ -1407,11 +1552,15 @@ with tab_consider:
         list(PLAN_TRANSLATION_LANGUAGES.keys()),
         index=0,
         help="日本語で生成した計画書部分だけを、選択した言語へ追加翻訳します。",
+        key=f"translation_language_{panel}",
     )
     target_translation_language = PLAN_TRANSLATION_LANGUAGES[translation_language_label]
 
+    # エラーで生成できなかったときに備えて、入力内容をファイルに控えられるようにする
+    render_input_backup_download(panel, joint)
+
     # 実行ボタン
-    if st.button("🚀 生成開始", type="primary", use_container_width=True):
+    if st.button("🚀 生成開始", type="primary", use_container_width=True, key=f"btn_generate_{panel}"):
         # 新しい生成を始めたら、前回の結果を残さない
         st.session_state.pop(GENERATION_RESULT_STATE_KEY, None)
         if not diagnosis.strip():
@@ -1674,7 +1823,7 @@ with tab_consider:
                 ] or [f"- {summarize_gemini_error_detail(error)}"]
                 with st.expander("エラーの詳細（管理者向け）"):
                     st.markdown("\n".join(failure_lines))
-                st.stop()
+                return
 
             try:
                 response_text = response.text
@@ -1692,7 +1841,7 @@ with tab_consider:
                         "Geminiのレスポンス本文を取得できませんでした。"
                         "モデル名、利用上限、安全性フィルタ、通信状況を確認してください。"
                     )
-                st.stop()
+                return
 
             # 電子カルテ用（初回評価）では、目印をROM・MMTの表に置き換える
             if not patient_change:
@@ -1856,7 +2005,7 @@ with tab_consider:
             st.warning(f"出力が短すぎる可能性があります。（{generation_result['output_length']}文字）")
         if generation_result["output_too_long"]:
             st.warning(f"出力が長すぎる可能性があります。（{generation_result['output_length']}文字）")
-        st.text_area("Copy & Paste", generation_result["display_text"], height=600)
+        st.text_area("Copy & Paste", generation_result["display_text"], height=600, key=f"copy_paste_{panel}_{generation_result['file_name']}")
         if generation_result["translation_warning"]:
             st.warning(generation_result["translation_warning"])
         if generation_result.get("protocol_warning"):
@@ -1868,7 +2017,7 @@ with tab_consider:
             file_name=generation_result["file_name"],
             mime="text/plain",
             on_click="ignore",
-            key=f"download_{generation_result['file_name']}",
+            key=f"download_{panel}_{generation_result['file_name']}",
         )
         if st.session_state.pop(PENDING_AUTO_DOWNLOAD_STATE_KEY, False) and auto_download_enabled:
             render_auto_download(
@@ -1881,3 +2030,13 @@ with tab_consider:
                 f"「{generation_result['file_name']}」の自動保存を実行しました。"
                 "ダウンロードされていない場合は「テキストで保存」を押してください。"
             )
+
+
+# ⑧と⑨の両方に同じ「確認・生成」を置く（⑨は計画書更新の入力があるときだけ）
+with tab_consider:
+    render_generation_panel("consider")
+with tab_plan_update:
+    render_generation_panel("plan")
+
+# 初めて表示された入力欄の値を「初期値」として覚える（リセットで使う）。必ずファイルの最後に置く
+remember_input_defaults()
