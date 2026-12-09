@@ -69,7 +69,7 @@ from pt_app_utils import TUG_REFERENCE_CUTOFF_SECONDS
 from pt_app_utils import validate_ai_output
 
 # アプリのバージョン情報
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.9.1"
 APP_UPDATED_DATE = "2026年12月9日"
 APP_UPDATE_SUMMARY = "⑨計画書更新タブに生成ボタン・入力内容の保存と読み込みに対応"
 
@@ -1465,9 +1465,9 @@ def render_generation_panel(panel):
     """
     if panel == "plan":
         st.divider()
+        st.subheader("🚀 計画書更新の生成")
         if not patient_change.strip():
-            st.info("上の欄にカルテ内容を入力すると、ここで計画書更新を生成できます。初回評価は「⑧ 考察・生成」で生成してください。")
-            return
+            st.info("上の欄にカルテ内容を入力してから「生成開始」を押してください。初回評価は「⑧ 考察・生成」で生成してください。")
     with st.expander("📋 Geminiへ送信する内容の要約を確認", expanded=(panel == "consider")):
         st.markdown(
             f"""
@@ -1563,7 +1563,9 @@ def render_generation_panel(panel):
     if st.button("🚀 生成開始", type="primary", use_container_width=True, key=f"btn_generate_{panel}"):
         # 新しい生成を始めたら、前回の結果を残さない
         st.session_state.pop(GENERATION_RESULT_STATE_KEY, None)
-        if not diagnosis.strip():
+        if panel == "plan" and not patient_change.strip():
+            st.warning("「計画書更新用カルテ内容」が空欄です。上の欄にカルテ内容を貼り付けてから押してください。")
+        elif not diagnosis.strip():
             st.error("病名が未入力です。サイドバーの「病名を入力（必須）」に入力してください。")
         elif date_order_invalid:
             st.error("リハ開始日が発症日より前になっています。サイドバーの日付を確認してください。")
