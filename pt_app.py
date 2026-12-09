@@ -10,6 +10,8 @@ from pt_app_utils import build_input_backup_text
 from pt_app_utils import build_input_backup_file_name
 from pt_app_utils import parse_input_backup_text
 from pt_app_utils import is_backup_target_key
+from pt_app_utils import build_reset_value
+import copy
 from pt_app_utils import build_output_download_text
 from pt_app_utils import build_output_file_name
 from pt_app_utils import classify_gemini_error
@@ -367,6 +369,52 @@ JAPAN_TIMEZONE = ZoneInfo("Asia/Tokyo")
 
 BACKUP_UPLOADER_KEY = "backup_uploader"
 BACKUP_MESSAGE_STATE_KEY = "backup_load_message"
+# 入力欄の初期値（最初に表示されたときの値）を覚えておき、リセットで元に戻すために使う
+WIDGET_DEFAULTS_STATE_KEY = "_widget_defaults"
+BACKUP_LOADED_KEYS_STATE_KEY = "_backup_loaded_keys"
+RESET_CONFIRMING_STATE_KEY = "_reset_confirming"
+
+
+def restore_input_defaults():
+    """入力欄を初期値に戻す。
+
+    st.session_state.clear() だと画面側に古い入力が残るため、各入力欄のキーへ初期値を「代入」して画面にも反映させる。
+    """
+    defaults = st.session_state.get(WIDGET_DEFAULTS_STATE_KEY, {})
+    today = datetime.datetime.now(JAPAN_TIMEZONE).date()
+    for key in list(st.session_state.keys()):
+        key = str(key)
+        if key.startswith(("privacy", "dates_confirmed")):
+            st.session_state[key] = False  # 確認チェックは外す
+        elif key.startswith("copy_paste_"):
+            del st.session_state[key]
+        elif is_backup_target_key(key):
+            current_value = st.session_state[key]
+            if isinstance(current_value, datetime.date):
+                st.session_state[key] = today  # 日付は今日（日本時間）に戻す
+            elif key in defaults:
+                st.session_state[key] = copy.deepcopy(defaults[key])
+            else:
+                st.session_state[key] = build_reset_value(current_value, today)
+    for key in (GENERATION_RESULT_STATE_KEY, PENDING_AUTO_DOWNLOAD_STATE_KEY, BACKUP_LOADED_KEYS_STATE_KEY):
+        st.session_state.pop(key, None)
+
+
+def reset_input_data():
+    """「はい、リセットする」で実行（APIキーとモデル設定は残す）。"""
+    restore_input_defaults()
+    st.session_state[RESET_CONFIRMING_STATE_KEY] = False
+    st.session_state["_reset_message"] = "入力データをリセットしました。"
+
+
+def remember_input_defaults():
+    """画面の最後に呼び、初めて表示された入力欄の値を初期値として覚える（読み込んだ値は除く）。"""
+    defaults = st.session_state.setdefault(WIDGET_DEFAULTS_STATE_KEY, {})
+    loaded_keys = st.session_state.get(BACKUP_LOADED_KEYS_STATE_KEY, set())
+    for key in list(st.session_state.keys()):
+        key = str(key)
+        if is_backup_target_key(key) and key not in defaults and key not in loaded_keys:
+            defaults[key] = copy.deepcopy(st.session_state[key])
 
 
 def load_input_backup():
@@ -384,13 +432,11 @@ def load_input_backup():
     except ValueError as error:
         st.session_state[BACKUP_MESSAGE_STATE_KEY] = ("error", str(error))
         return
-    # 今の入力を消してから、ファイルの内容に置き換える（チェックの外し忘れなどを残さないため）
-    for key in list(st.session_state.keys()):
-        if is_backup_target_key(key):
-            del st.session_state[key]
+    # 今の入力を初期値に戻してから、ファイルの内容に置き換える（チェックの外し忘れなどを残さないため）
+    restore_input_defaults()
     for key, value in values.items():
         st.session_state[key] = value
-    st.session_state.pop(GENERATION_RESULT_STATE_KEY, None)
+    st.session_state[BACKUP_LOADED_KEYS_STATE_KEY] = set(values.keys())
     message = f"入力内容を読み込みました（{len(values)}項目）。各タブの内容を確認してから生成してください。"
     if file_version and file_version != APP_VERSION:
         message += f"\n\n※別のバージョン（v{file_version}）で保存したファイルです。読み込めなかった項目がないか確認してください。"
@@ -434,9 +480,22 @@ st.warning(
 
 # --- サイドバー ---
 with st.sidebar:
-    if st.button("🗑️ 入力データをリセット", use_container_width=True):
-        st.session_state.clear()
-        st.rerun()
+    # リセットは確認を1回はさむ（押し間違いで入力が消えないようにする）
+    if not st.session_state.get(RESET_CONFIRMING_STATE_KEY):
+        if st.button("🗑️ 入力データをリセット", use_container_width=True, key="btn_reset_start"):
+            st.session_state[RESET_CONFIRMING_STATE_KEY] = True
+            st.rerun()
+    else:
+        st.warning("入力した内容をすべて消します。よろしいですか？（APIキーとモデル設定は残ります）")
+        reset_yes_column, reset_no_column = st.columns(2)
+        with reset_yes_column:
+            st.button("はい、リセット", type="primary", use_container_width=True, key="btn_reset_yes", on_click=reset_input_data)
+        with reset_no_column:
+            if st.button("キャンセル", use_container_width=True, key="btn_reset_no"):
+                st.session_state[RESET_CONFIRMING_STATE_KEY] = False
+                st.rerun()
+    if st.session_state.get("_reset_message"):
+        st.success(st.session_state.pop("_reset_message"))
 
     # 保存した入力内容の読み込み（ファイルを選んでからボタンを押す2段階にして、誤って上書きしないようにする）
     with st.expander("📂 保存した入力内容を読み込む", expanded=bool(st.session_state.get(BACKUP_MESSAGE_STATE_KEY))):
@@ -1978,3 +2037,6 @@ with tab_consider:
     render_generation_panel("consider")
 with tab_plan_update:
     render_generation_panel("plan")
+
+# 初めて表示された入力欄の値を「初期値」として覚える（リセットで使う）。必ずファイルの最後に置く
+remember_input_defaults()

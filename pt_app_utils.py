@@ -1505,3 +1505,16 @@ def parse_input_backup_text(text):
 def build_input_backup_file_name(joint, exported_at):
     """バックアップのファイル名（患者情報を含めない）。"""
     return f"入力バックアップ_{joint}_{exported_at.strftime('%Y%m%d_%H%M')}.txt"
+
+
+def build_reset_value(current_value, today):
+    """リセット時の値（初期値がわからない入力欄用）。型に合わせて空の値にする。"""
+    if isinstance(current_value, bool):
+        return False
+    if isinstance(current_value, str):
+        return ""
+    if isinstance(current_value, (list, tuple)):
+        return []
+    if isinstance(current_value, datetime.date) and not isinstance(current_value, datetime.datetime):
+        return today
+    return None

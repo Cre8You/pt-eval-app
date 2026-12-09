@@ -62,6 +62,14 @@ class InputBackupTest(unittest.TestCase):
     def test_file_name_has_no_patient_info(self):
         self.assertEqual(build_input_backup_file_name("膝関節", self.now), "入力バックアップ_膝関節_20261209_1305.txt")
 
+    def test_reset_value_by_type(self):
+        from pt_app_utils import build_reset_value
+        today = datetime.date(2026, 12, 9)
+        self.assertEqual(
+            [build_reset_value(v, today) for v in ("abc", True, ["筋"], datetime.date(2026, 1, 1), 120, None)],
+            ["", False, [], today, None, None],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
