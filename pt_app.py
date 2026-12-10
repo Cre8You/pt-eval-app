@@ -34,6 +34,7 @@ from pt_app_utils import list_generate_models
 from pt_app_utils import summarize_gemini_error_detail
 from pt_app_utils import build_text_table
 from pt_app_utils import format_rom_table_cell
+from pt_app_utils import format_mmt_table_cell
 from pt_app_utils import insert_measurement_table
 from pt_app_utils import MMT_TABLE_MARKER
 from pt_app_utils import ROM_TABLE_MARKER
@@ -71,9 +72,9 @@ from pt_app_utils import TUG_REFERENCE_CUTOFF_SECONDS
 from pt_app_utils import validate_ai_output
 
 # アプリのバージョン情報
-APP_VERSION = "1.9.2"
-APP_UPDATED_DATE = "2026年12月9日"
-APP_UPDATE_SUMMARY = "生成の高速化（Flash系の考える量を控えめに）・作成時間の表示"
+APP_VERSION = "1.10.0"
+APP_UPDATED_DATE = "2026年12月10日"
+APP_UPDATE_SUMMARY = "MMTに疼痛ありチェック・頸部ROMに肩甲帯を追加"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -169,6 +170,11 @@ JOINT_CONFIG = {
 }
 
 ROM_GROUP_BY_ITEM = {
+    # 頸部は「頸椎（正中で1つ）」と「肩甲帯（左右）」に分けて表示する
+    "頸部": {
+        **{item: "頸椎" for item in ("屈曲", "伸展", "右側屈", "左側屈", "右回旋", "左回旋", "CV角")},
+        **{item: "肩甲帯" for item in ("肩甲帯屈曲", "肩甲帯伸展", "肩甲帯挙上", "肩甲帯引き下げ")},
+    },
     "股関節": {
         **{item: "股関節" for item in ("屈曲", "伸展", "外転", "内転", "外旋", "内旋")},
         **{item: "膝関節" for item in ("膝関節屈曲", "膝関節伸展")},
@@ -645,6 +651,7 @@ with tab_pain:
     rom_pain_results = {s: {} for s in sides_to_eval}
     endfeel_results = {s: {} for s in sides_to_eval}
     mmt_results = {s: {} for s in sides_to_eval}
+    mmt_pain_results = {s: {} for s in sides_to_eval}  # MMT測定時の疼痛の有無
     sensory_results = {s: {} for s in sides_to_eval}
     special_results = {s: {} for s in sides_to_eval}
     check_results = {s: {} for s in sides_to_eval}
@@ -682,7 +689,10 @@ with tab_rom:
             current_rom_group = rom_group
         rom_display_name = format_rom_display_name(item, ref)
         rom_help = format_rom_measurement_help(ref, ROM_MEASUREMENT_AXES.get(joint, {}).get(item))
-        is_median_item = (joint == "腰部" and item in ["屈曲", "伸展", "右側屈", "左側屈", "右回旋", "左回旋"]) or joint == "頸部"
+        # 頸椎は正中で1つ、肩甲帯は左右で測定する
+        is_median_item = (joint == "腰部" and item in ["屈曲", "伸展", "右側屈", "左側屈", "右回旋", "左回旋"]) or (
+            joint == "頸部" and not item.startswith("肩甲帯")
+        )
     
         if is_median_item:
             if needs_ef:
@@ -846,13 +856,20 @@ with tab_strength:
         is_median_item = (joint == "腰部" and item in ["体幹屈筋群", "体幹伸筋群", "腹斜筋群"]) or (joint == "頸部" and item == "頚部伸筋群")
     
         if is_median_item:
-            c1, _ = st.columns([1, 3])
+            c1, c1_pain, _ = st.columns([1, 0.6, 2.4])
             with c1:
                 mmt_results["正中"][item] = st.selectbox(mmt_display_name, mmt_opts, index=None, key=f"mc_{item}", placeholder="未測定")
+            with c1_pain:
+                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                mmt_pain_results["正中"][item] = st.checkbox("疼痛あり", key=f"mcpain_{item}")
         elif side == "両側":
             # 右・左の間に、同じグレード内の左右差も表せる比較記号（＞・＝・＜）を置く
-            c1, c_cmp, c2, _ = st.columns([1, 0.55, 1, 1.45])
+            # 各グレードの横に「疼痛あり」（測定時の疼痛）のチェックを置く
+            c1, c1_pain, c_cmp, c2, c2_pain, _ = st.columns([1, 0.75, 0.55, 1, 0.75, 0.55])
             with c1: mmt_results["右"][item] = st.selectbox(f"【右】{mmt_display_name}", mmt_opts, index=None, key=f"mr_{item}", placeholder="未測定")
+            with c1_pain:
+                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                mmt_pain_results["右"][item] = st.checkbox("疼痛あり", key=f"mrpain_{item}")
             with c_cmp:
                 mmt_comparisons[item] = st.selectbox(
                     "右と左",
@@ -863,6 +880,9 @@ with tab_strength:
                     help="同じグレードでも左右差がある場合に選びます。例：右4＞左4（右のほうが強い）",
                 )
             with c2: mmt_results["左"][item] = st.selectbox(f"【左】{mmt_display_name}", mmt_opts, index=None, key=f"ml_{item}", placeholder="未測定")
+            with c2_pain:
+                st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
+                mmt_pain_results["左"][item] = st.checkbox("疼痛あり", key=f"mlpain_{item}")
             if has_mmt_comparison_conflict(
                 mmt_results["右"][item], mmt_results["左"][item], mmt_comparisons[item]
             ):
@@ -1361,6 +1381,10 @@ for item in JOINT_CONFIG[joint]["mmt"]:
         left=mmt_results.get("左", {}).get(item),
         comparison=mmt_comparisons.get(item),
         median=mmt_results.get("正中", {}).get(item),
+        # グレードを入れた筋だけ疼痛を反映する（未測定の筋のチェックは無視）
+        right_pain=bool(mmt_pain_results.get("右", {}).get(item)),
+        left_pain=bool(mmt_pain_results.get("左", {}).get(item)),
+        median_pain=bool(mmt_pain_results.get("正中", {}).get(item)),
     )
     if mmt_item_text:
         mmt_prompt_items.append(mmt_item_text)
@@ -1401,21 +1425,26 @@ mmt_median_rows = []
 mmt_normal_items = []
 for item in JOINT_CONFIG[joint]["mmt"]:
     if mmt_results.get("正中", {}).get(item) is not None:
-        mmt_median_rows.append([item, mmt_results["正中"][item]])
+        mmt_median_rows.append([
+            item,
+            format_mmt_table_cell(mmt_results["正中"][item], mmt_pain_results.get("正中", {}).get(item)),
+        ])
         continue
     right_grade = mmt_results.get("右", {}).get(item)
     left_grade = mmt_results.get("左", {}).get(item)
     if right_grade is None and left_grade is None:
         continue
-    # 左右ともMMT5（比較記号なし）の筋は、低下所見が埋もれないよう表の下に1行でまとめる
-    if right_grade == "5" and left_grade == "5" and not mmt_comparisons.get(item):
+    right_pain = bool(mmt_pain_results.get("右", {}).get(item))
+    left_pain = bool(mmt_pain_results.get("左", {}).get(item))
+    # 左右ともMMT5（比較記号・疼痛なし）の筋は、低下所見が埋もれないよう表の下に1行でまとめる
+    if right_grade == "5" and left_grade == "5" and not mmt_comparisons.get(item) and not (right_pain or left_pain):
         mmt_normal_items.append(item)
         continue
-    row = [item, right_grade or "－"]
+    row = [item, format_mmt_table_cell(right_grade, right_pain and right_grade is not None)]
     if mmt_comparison_used:
         comparison = mmt_comparisons.get(item) if right_grade and left_grade else None
         row.append(comparison or "")
-    row.append(left_grade or "－")
+    row.append(format_mmt_table_cell(left_grade, left_pain and left_grade is not None))
     mmt_bilateral_rows.append(row)
 mmt_table_lines = build_text_table(
     ["筋", "右", "比較", "左"] if mmt_comparison_used else ["筋", "右", "左"], mmt_bilateral_rows
