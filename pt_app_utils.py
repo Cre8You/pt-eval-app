@@ -16,6 +16,11 @@ ROM_REFERENCE_VALUES = {
         "右回旋": 60,
         "左回旋": 60,
         "CV角": None,
+        # 肩甲帯（左右で測定する）
+        "肩甲帯屈曲": 20,
+        "肩甲帯伸展": 20,
+        "肩甲帯挙上": 20,
+        "肩甲帯引き下げ": 10,
     },
     "腰部": {
         "屈曲": 45,
@@ -107,6 +112,9 @@ ROM_REFERENCE_VALUES = {
 # 関節可動域表示ならびに測定法（2022年4月改訂）の基本軸・移動軸。
 # 参考可動域がない項目（CV角、外旋(3rd)、内旋(結帯)、外反、母指対立、SLR）は対象外。
 _CERVICAL_FLEXION_AXES = ("肩峰を通る床への垂直線", "外耳孔と頭頂を結ぶ線")
+# 肩甲帯（日本リハビリテーション医学会ほか『関節可動域表示ならびに測定法（2022年4月改訂）』）
+_SCAPULAR_FLEXION_AXES = ("両側の肩峰を結ぶ線", "頭頂と肩峰を結ぶ線")
+_SCAPULAR_ELEVATION_AXES = ("両側の肩峰を結ぶ線", "肩峰と胸骨上縁を結ぶ線")
 _CERVICAL_LATERAL_FLEXION_AXES = (
     "第7頸椎棘突起と第1仙椎の棘突起を結ぶ線",
     "頭頂と第7頸椎棘突起を結ぶ線",
@@ -166,6 +174,10 @@ ROM_MEASUREMENT_AXES = {
         "左側屈": _CERVICAL_LATERAL_FLEXION_AXES,
         "右回旋": _CERVICAL_ROTATION_AXES,
         "左回旋": _CERVICAL_ROTATION_AXES,
+        "肩甲帯屈曲": _SCAPULAR_FLEXION_AXES,
+        "肩甲帯伸展": _SCAPULAR_FLEXION_AXES,
+        "肩甲帯挙上": _SCAPULAR_ELEVATION_AXES,
+        "肩甲帯引き下げ": _SCAPULAR_ELEVATION_AXES,
     },
     "腰部": {
         "屈曲": _THORACOLUMBAR_FLEXION_AXES,
@@ -1055,21 +1067,41 @@ MMT_GRADE_ORDER = ("0", "1", "2", "3-", "3", "3+", "4", "5")
 MMT_COMPARISON_OPTIONS = ("＞", "＝", "＜")
 
 
-def format_mmt_prompt_item(muscle_name, right=None, left=None, comparison=None, median=None):
+def format_mmt_prompt_item(
+    muscle_name,
+    right=None,
+    left=None,
+    comparison=None,
+    median=None,
+    right_pain=False,
+    left_pain=False,
+    median_pain=False,
+):
     """Geminiへ送るMMTの1項目を作る。未測定ならNoneを返す。
 
     例：棘上筋(右4＞左4)、棘上筋(右4、左5)、棘上筋(右4)、体幹屈筋群(4)
+    測定時に疼痛があれば、そのグレードの後ろに「（疼痛あり）」をつける。例：棘上筋(右4（疼痛あり）＞左4)
     """
+    def grade_text(grade, has_pain):
+        return f"{grade}（疼痛あり）" if has_pain else f"{grade}"
+
     if median is not None:
-        return f"{muscle_name}({median})"
+        return f"{muscle_name}({grade_text(median, median_pain)})"
     if right is not None and left is not None:
         separator = comparison if comparison in MMT_COMPARISON_OPTIONS else "、"
-        return f"{muscle_name}(右{right}{separator}左{left})"
+        return f"{muscle_name}(右{grade_text(right, right_pain)}{separator}左{grade_text(left, left_pain)})"
     if right is not None:
-        return f"{muscle_name}(右{right})"
+        return f"{muscle_name}(右{grade_text(right, right_pain)})"
     if left is not None:
-        return f"{muscle_name}(左{left})"
+        return f"{muscle_name}(左{grade_text(left, left_pain)})"
     return None
+
+
+def format_mmt_table_cell(grade, has_pain=False):
+    """MMTの表の1マス。例：4(痛)。未測定は「－」（ROMの表と同じ書き方）。"""
+    if grade is None or grade == "":
+        return "－"
+    return f"{grade}(痛)" if has_pain else str(grade)
 
 
 def has_mmt_comparison_conflict(right, left, comparison):
