@@ -273,7 +273,40 @@ MMT_MYOTOME_MAP = {
     "下腿三頭筋": "S1-S2、主にS1",
     "足趾屈筋": "L5-S2",
     "足趾伸筋": "L5-S1、主にL5",
+    "長母趾伸筋": "L4-S1、主にL5",
 }
+
+# 腰部の「髄節レベルのキーマッスル」（ASIA/ISNCSCIの下肢キーマッスルに準じる）
+# 入力画面で髄節レベルの見出しとして使う。出力（カルテ）には髄節を書かない方針は変えない
+LUMBAR_KEY_MUSCLES = {
+    "腸腰筋": "L2",
+    "大腿四頭筋": "L3",
+    "前脛骨筋": "L4",
+    "長母趾伸筋": "L5",
+    "下腿三頭筋": "S1",
+}
+
+# 髄節レベルごとの代表的な腱反射とキーマッスル（⑤感覚・テストの髄節レベル表で使う）
+# 腱反射は複数の神経根が関わるため、レベルは主な目安。
+# 内側ハムストリングス反射（L5）は健常者でも出にくいことがあり、左右差の参考として扱う
+SEGMENT_REFLEXES = {
+    "頸部": {"C5": "上腕二頭筋反射", "C6": "腕橈骨筋反射", "C7": "上腕三頭筋反射"},
+    "腰部": {"L4": "膝蓋腱反射", "L5": "内側ハムストリングス反射", "S1": "アキレス腱反射"},
+}
+SEGMENT_KEY_MUSCLES = {
+    "C5": "肘屈筋（上腕二頭筋）",
+    "C6": "手関節背屈筋",
+    "C7": "肘伸筋（上腕三頭筋）",
+    "C8": "指屈筋（中指）",
+    "Th1": "小指外転筋",
+    "L2": "腸腰筋",
+    "L3": "大腿四頭筋",
+    "L4": "前脛骨筋",
+    "L5": "長母趾伸筋",
+    "S1": "下腿三頭筋",
+}
+# 腱反射の記録（日本でよく使う －、±、＋、＋＋、＋＋＋ の表記）
+REFLEX_GRADE_OPTIONS = ("消失(－)", "低下(±)", "正常(＋)", "やや亢進(＋＋)", "亢進(＋＋＋)")
 
 NECK_MMT_ITEMS = (
     "頚部伸筋群",
@@ -393,6 +426,8 @@ PHYSICAL_THERAPY_EVALUATION_MIN_LENGTH = 150
 PHYSICAL_THERAPY_EVALUATION_MAX_LENGTH = 250
 LAXITY_MAX_SCORE = 7.0
 LOWER_LIMB_BALANCE_JOINTS = {"股関節", "膝関節", "足関節"}
+# バランス評価（TUG・片脚立位・SEBT）を入力できる部位（腰部も対象）
+BALANCE_EVALUATION_JOINTS = LOWER_LIMB_BALANCE_JOINTS | {"腰部"}
 TUG_REFERENCE_CUTOFF_SECONDS = 13.5
 SINGLE_LEG_STANCE_REFERENCE_SECONDS = 5.0
 SEBT_COMPOSITE_REFERENCE_PERCENT = 94.0
@@ -1281,6 +1316,69 @@ INSTRUCTION_LEFTOVER_PATTERN = re.compile(r"[（(][^（）()\n]{0,20}\d+\s*文�
 def find_instruction_leftovers(response_text):
     """出力に残った「（100文字以内）」などの指示文を返す。"""
     return INSTRUCTION_LEFTOVER_PATTERN.findall(str(response_text or ""))
+
+
+def format_reflex_prompt_items(reflex_results, segment_reflexes):
+    """腱反射の入力を「膝蓋腱反射(L4)：右正常(＋)、左低下(±)」の形の文字列リストにする。
+
+    reflex_results は {"右": {反射名: グレード}, "左": {...}}。未測定（None）の側は書かない。
+    """
+    items = []
+    for level, reflex_name in segment_reflexes.items():
+        parts = [
+            f"{side}{reflex_results.get(side, {}).get(reflex_name)}"
+            for side in ("右", "左")
+            if reflex_results.get(side, {}).get(reflex_name)
+        ]
+        if parts:
+            items.append(f"{reflex_name}({level})：{'、'.join(parts)}")
+    return items
+
+
+def group_rom_items(items, group_by_item, default_group):
+    """ROMの項目を関節（グループ）ごとにまとめる。順番は最初に出てきた順。
+
+    戻り値は [(グループ名, [項目, ...]), ...]。グループが決まっていない項目は default_group に入れる。
+    """
+    groups = {}
+    for item in items:
+        groups.setdefault(group_by_item.get(item, default_group), []).append(item)
+    return list(groups.items())
+
+
+def count_entered_values(state, keys):
+    """session_state のうち、値が入っている（None・空欄でない）キーの数を数える。"""
+    return sum(1 for key in keys if state.get(key) not in (None, ""))
+
+
+def build_sit_to_stand_line(
+    *,
+    findings_right=(),
+    findings_left=(),
+    findings_common=(),
+    five_times_seconds=None,
+    cs30_count=None,
+    condition="",
+):
+    """立ち上がり動作の観察・測定をGeminiへ送る1行にまとめる。何もなければ空文字。"""
+    parts = []
+    seconds = _nonnegative_number_or_none(five_times_seconds)
+    if seconds is not None:
+        parts.append(f"5回立ち上がりテスト{seconds:.1f}秒")
+    count = _nonnegative_number_or_none(cs30_count)
+    if count is not None:
+        parts.append(f"CS-30 {int(count)}回")
+    condition_text = str(condition or "").strip()
+    if parts and condition_text:
+        parts[-1] += f"（条件：{condition_text}）"
+    elif condition_text:
+        parts.append(f"条件：{condition_text}")
+    parts.extend(findings_common)
+    if findings_right:
+        parts.append("右下肢：" + "・".join(findings_right))
+    if findings_left:
+        parts.append("左下肢：" + "・".join(findings_left))
+    return "、".join(parts)
 
 
 def split_check_items(items):
