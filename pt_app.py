@@ -55,7 +55,6 @@ from pt_app_utils import format_rom_display_name
 from pt_app_utils import format_rom_measurement_help
 from pt_app_utils import is_plan_translation_usable
 from pt_app_utils import LAXITY_MAX_SCORE
-from pt_app_utils import LOWER_LIMB_BALANCE_JOINTS
 from pt_app_utils import normalize_pt_free_text
 from pt_app_utils import NECK_MMT_ITEMS
 from pt_app_utils import PLAN_TRANSLATION_LANGUAGES
@@ -70,11 +69,20 @@ from pt_app_utils import summarize_free_text
 from pt_app_utils import summarize_items
 from pt_app_utils import TUG_REFERENCE_CUTOFF_SECONDS
 from pt_app_utils import validate_ai_output
+from pt_app_utils import BALANCE_EVALUATION_JOINTS
+from pt_app_utils import LUMBAR_KEY_MUSCLES
+from pt_app_utils import SEGMENT_REFLEXES
+from pt_app_utils import SEGMENT_KEY_MUSCLES
+from pt_app_utils import REFLEX_GRADE_OPTIONS
+from pt_app_utils import format_reflex_prompt_items
+from pt_app_utils import group_rom_items
+from pt_app_utils import count_entered_values
+from pt_app_utils import build_sit_to_stand_line
 
 # アプリのバージョン情報
-APP_VERSION = "1.10.0"
-APP_UPDATED_DATE = "2026年12月10日"
-APP_UPDATE_SUMMARY = "MMTに疼痛ありチェック・頸部ROMに肩甲帯を追加"
+APP_VERSION = "1.11.0"
+APP_UPDATED_DATE = "2026年12月18日"
+APP_UPDATE_SUMMARY = "腱反射（髄節レベル別）・腰部キーマッスルとバランス・ROMの関節ごと折りたたみ・立ち上がり評価を追加"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -113,7 +121,8 @@ JOINT_CONFIG = {
     },
     "腰部": {
         "rom": ROM_REFERENCE_VALUES["腰部"],
-        "mmt": ["体幹屈筋群", "体幹伸筋群", "腹斜筋群", "腸腰筋", "大殿筋", "中殿筋", "大腿筋膜張筋"],
+        # 後半の5筋は髄節レベルのキーマッスル（L2〜S1、LUMBAR_KEY_MUSCLES）
+        "mmt": ["体幹屈筋群", "体幹伸筋群", "腹斜筋群", "大殿筋", "中殿筋", "大腿筋膜張筋", "腸腰筋", "大腿四頭筋", "前脛骨筋", "長母趾伸筋", "下腿三頭筋"],
         "sensory": ["L1", "L2", "L3", "L4", "L5", "S1", "S2"],
         "special": ["Active-SLR", "FNSテスト", "Kempテスト", "Newtonテスト", "Valsalvaテスト", "叩打痛", "SLRテスト(神経根)", "Bragardテスト", "Slumpテスト", "Gaenslenテスト", "Thigh thrustテスト", "Prone instability test"],
         "check": ["寝返り困難", "起き上がり困難", "立ち上がり困難", "長時間の座位困難", "間欠性跛行", "体幹の側方偏移"]
@@ -170,6 +179,18 @@ JOINT_CONFIG = {
 }
 
 ROM_GROUP_BY_ITEM = {
+    # 腰部は「体幹」「股関節」「膝関節」「足関節」に分けて表示する
+    "腰部": {
+        **{item: "体幹" for item in ("屈曲", "伸展", "右側屈", "左側屈", "右回旋", "左回旋")},
+        **{item: "股関節" for item in ("股関節屈曲", "股関節伸展", "股関節外転", "股関節内転", "股関節外旋", "股関節内旋")},
+        **{item: "膝関節" for item in ("膝関節屈曲", "膝関節伸展")},
+        **{item: "足関節" for item in ("足関節背屈", "足関節底屈")},
+    },
+    "足関節": {
+        **{item: "足関節" for item in ("背屈", "底屈")},
+        **{item: "膝関節" for item in ("膝関節屈曲", "膝関節伸展")},
+        "SLR": "その他",
+    },
     # 頸部は「頸椎（正中で1つ）」と「肩甲帯（左右）」に分けて表示する
     "頸部": {
         **{item: "頸椎" for item in ("屈曲", "伸展", "右側屈", "左側屈", "右回旋", "左回旋", "CV角")},
@@ -681,12 +702,8 @@ with tab_rom:
                 "| 項目 | 参考可動域 | 基本軸 | 移動軸 |\n|---|---|---|---|\n"
                 + "\n".join(rom_axes_rows)
             )
-    current_rom_group = None
-    for item, ref in JOINT_CONFIG[joint]["rom"].items():
-        rom_group = ROM_GROUP_BY_ITEM.get(joint, {}).get(item)
-        if rom_group is not None and rom_group != current_rom_group:
-            st.markdown(f"#### {rom_group}")
-            current_rom_group = rom_group
+    def render_rom_item(item, ref):
+        """ROMの1項目（測定値・疼痛・End-Feel）を表示し、入力値を結果の辞書へ入れる。"""
         rom_display_name = format_rom_display_name(item, ref)
         rom_help = format_rom_measurement_help(ref, ROM_MEASUREMENT_AXES.get(joint, {}).get(item))
         # 頸椎は正中で1つ、肩甲帯は左右で測定する
@@ -696,7 +713,7 @@ with tab_rom:
     
         if is_median_item:
             if needs_ef:
-                c_val, c_pain, c_ef, _ = st.columns([1.5, 0.8, 2.5, 3])
+                c_val, c_pain, c_ef, _ = st.columns([1.5, 1.1, 2.5, 2.7])
                 with c_val: rom_results["正中"][item] = st.number_input(rom_display_name, value=None, step=1, format="%d", placeholder="未測定", key=f"c_{item}", help=rom_help)
                 with c_pain:
                     st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
@@ -705,14 +722,14 @@ with tab_rom:
                     st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
                     endfeel_results["正中"][item] = st.multiselect("End-Feel", EF_OPTIONS, key=f"ef_c_{item}", label_visibility="collapsed", placeholder="EFを選択")
             else:
-                c_val, c_pain, _ = st.columns([1.5, 0.8, 5.7])
+                c_val, c_pain, _ = st.columns([1.5, 1.1, 5.4])
                 with c_val: rom_results["正中"][item] = st.number_input(rom_display_name, value=None, step=1, format="%d", placeholder="未測定", key=f"c_{item}", help=rom_help)
                 with c_pain:
                     st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
                     rom_pain_results["正中"][item] = st.checkbox("疼痛あり", key=f"cpain_{item}")
         elif side == "両側":
             if needs_ef:
-                cr_val, cr_pain, cr_ef, cl_val, cl_pain, cl_ef, _ = st.columns([1.5, 0.8, 2.5, 1.5, 0.8, 2.5, 1])
+                cr_val, cr_pain, cr_ef, cl_val, cl_pain, cl_ef, _ = st.columns([1.5, 1.1, 2.3, 1.5, 1.1, 2.3, 0.2])
                 if item == "内旋(結帯)":
                     opts = ["Th4-8", "Th9-12", "L1-5", "仙骨", "腸骨"]
                     with cr_val: rom_results["右"][item] = st.selectbox(f"【右】{rom_display_name}", opts, index=None, key=f"r_{item}", placeholder="未測定")
@@ -733,7 +750,7 @@ with tab_rom:
                     st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
                     endfeel_results["左"][item] = st.multiselect("EF", EF_OPTIONS, key=f"ef_l_{item}", label_visibility="collapsed", placeholder="左EF")
             else:
-                cr_val, cr_pain, cl_val, cl_pain, _ = st.columns([1.5, 0.8, 1.5, 0.8, 3.4])
+                cr_val, cr_pain, cl_val, cl_pain, _ = st.columns([1.5, 1.1, 1.5, 1.1, 2.8])
                 if item == "内旋(結帯)":
                     opts = ["Th4-8", "Th9-12", "L1-5", "仙骨", "腸骨"]
                     with cr_val: rom_results["右"][item] = st.selectbox(f"【右】{rom_display_name}", opts, index=None, key=f"r_{item}", placeholder="未測定")
@@ -747,6 +764,25 @@ with tab_rom:
                 with cl_pain:
                     st.markdown("<div style='margin-top: 32px;'></div>", unsafe_allow_html=True)
                     rom_pain_results["左"][item] = st.checkbox("疼痛あり", key=f"lpain_{item}")
+
+
+    # 関節ごとに折りたたみ（プルダウン）で表示する。
+    # 評価部位の関節（膝関節なら膝関節、腰部なら体幹）と、すでに入力がある関節は開いた状態にし、
+    # 入力件数を見出しに出す（折りたたんでも入力内容は保持される）
+    rom_items = JOINT_CONFIG[joint]["rom"]
+    rom_groups = group_rom_items(list(rom_items), ROM_GROUP_BY_ITEM.get(joint, {}), joint)
+    group_names = [name for name, _ in rom_groups]
+    main_rom_group = joint if joint in group_names else group_names[0]
+    for rom_group, group_items in rom_groups:
+        entered_count = count_entered_values(
+            st.session_state,
+            [f"{prefix}_{item}" for item in group_items for prefix in ("c", "r", "l")],
+        )
+        group_label = f"{rom_group}（{len(group_items)}項目"
+        group_label += f"・入力{entered_count}件）" if entered_count else "）"
+        with st.expander(group_label, expanded=rom_group == main_rom_group or entered_count > 0):
+            for item in group_items:
+                render_rom_item(item, rom_items[item])
 
     st.divider()
 
@@ -853,6 +889,14 @@ with tab_strength:
     mmt_comparisons = {}
     for item in JOINT_CONFIG[joint]["mmt"]:
         mmt_display_name = format_mmt_display_name(item)
+        # 腰部は髄節レベルのキーマッスル（L2〜S1）を見出しで分け、レベルを筋名の前に出す
+        if joint == "腰部" and item == JOINT_CONFIG["腰部"]["mmt"][0]:
+            st.markdown("#### 体幹・殿部")
+        if joint == "腰部" and item in LUMBAR_KEY_MUSCLES:
+            if item == next(iter(LUMBAR_KEY_MUSCLES)):
+                st.markdown("#### 髄節レベルのキーマッスル（L2〜S1）")
+                st.caption("神経根症状の確認用です。L2 腸腰筋、L3 大腿四頭筋、L4 前脛骨筋、L5 長母趾伸筋、S1 下腿三頭筋。")
+            mmt_display_name = f"{LUMBAR_KEY_MUSCLES[item]}：{mmt_display_name}"
         is_median_item = (joint == "腰部" and item in ["体幹屈筋群", "体幹伸筋群", "腹斜筋群"]) or (joint == "頸部" and item == "頚部伸筋群")
     
         if is_median_item:
@@ -921,9 +965,9 @@ with tab_strength:
     st.info("入力できたら、上の「④ バランス」タブへ進んでください。")
 
 with tab_balance:
-    balance_evaluation_enabled = joint in LOWER_LIMB_BALANCE_JOINTS
+    balance_evaluation_enabled = joint in BALANCE_EVALUATION_JOINTS
     if not balance_evaluation_enabled:
-        st.info("バランス評価（TUG・片脚立位・SEBT）は、股関節・膝関節・足関節で入力できます。この部位では次のタブへ進んでください。")
+        st.info("バランス評価（TUG・片脚立位・SEBT）は、腰部・股関節・膝関節・足関節で入力できます。この部位では次のタブへ進んでください。")
     tug_seconds = None
     tug_condition = ""
     single_leg_stance_right = None
@@ -1132,9 +1176,12 @@ with tab_balance:
     st.info("入力できたら、上の「⑤ 感覚・テスト」タブへ進んでください。")
 
 with tab_sensory:
+    # 腱反射（頸部・腰部のみ）。{"右": {反射名: グレード}, "左": {...}}
+    segment_reflexes = SEGMENT_REFLEXES.get(joint, {})
+    reflex_results = {"右": {}, "左": {}}
     # --- 感覚検査 ---
     if "sensory" in JOINT_CONFIG[joint] and JOINT_CONFIG[joint]["sensory"]:
-        st.subheader("🪡 感覚検査（表在感覚異常など）")
+        st.subheader("🪡 感覚・腱反射（髄節レベル別）")
         if joint == "頸部":
             with st.expander("📖 頸部のデルマトーム（知覚領域）を開く"):
                 try:
@@ -1147,14 +1194,46 @@ with tab_sensory:
                     st.image("dermatome2.jpg", width=400)
                 except Exception:
                     st.warning("デルマトーム画像を読み込めませんでした。")
-        st.caption("感覚異常がある領域にチェックを入れてください。")
-        sensory_sides = ["右", "左"] if side == "両側" else ["正中"]
-        for s in sensory_sides:
-            prefix = f"【{s}】" if side == "両側" else ""
-            c_sens = st.columns(4)
-            for i, sens in enumerate(JOINT_CONFIG[joint]["sensory"]):
-                with c_sens[i % 4]:
-                    sensory_results[s][sens] = st.checkbox(f"{prefix}{sens}", key=f"sens_{s}_{sens}")
+        # 髄節レベルごとに「感覚（デルマトーム）・腱反射・キーマッスル」を1行に並べる
+        st.caption(
+            "髄節レベルごとに、感覚異常がある側にチェックし、腱反射を選んでください。"
+            "キーマッスルのMMTは「③ 筋力・MMT」で入力します。"
+        )
+        header_cols = st.columns([0.8, 0.9, 0.9, 1.8, 1.4, 1.4, 1.8])
+        for header_col, header_text in zip(
+            header_cols,
+            ["レベル", "感覚 右", "感覚 左", "腱反射", "反射 右", "反射 左", "キーマッスル"],
+        ):
+            header_col.markdown(f"**{header_text}**")
+        for sens in JOINT_CONFIG[joint]["sensory"]:
+            c_lv, c_sr, c_sl, c_rf, c_rr, c_rl, c_km = st.columns([0.8, 0.9, 0.9, 1.8, 1.4, 1.4, 1.8])
+            c_lv.markdown(f"**{sens}**")
+            # キーは従来どおり（保存した入力の読み込みとの互換のため）
+            with c_sr:
+                sensory_results["右"][sens] = st.checkbox(f"{sens} 右 感覚異常", key=f"sens_右_{sens}", label_visibility="collapsed")
+            with c_sl:
+                sensory_results["左"][sens] = st.checkbox(f"{sens} 左 感覚異常", key=f"sens_左_{sens}", label_visibility="collapsed")
+            reflex_name = segment_reflexes.get(sens)
+            if reflex_name:
+                c_rf.markdown(reflex_name)
+                with c_rr:
+                    reflex_results["右"][reflex_name] = st.selectbox(
+                        f"{reflex_name} 右", REFLEX_GRADE_OPTIONS, index=None,
+                        key=f"reflex_右_{reflex_name}", placeholder="未検査", label_visibility="collapsed",
+                    )
+                with c_rl:
+                    reflex_results["左"][reflex_name] = st.selectbox(
+                        f"{reflex_name} 左", REFLEX_GRADE_OPTIONS, index=None,
+                        key=f"reflex_左_{reflex_name}", placeholder="未検査", label_visibility="collapsed",
+                    )
+            else:
+                c_rf.markdown("－")
+            c_km.markdown(SEGMENT_KEY_MUSCLES.get(sens, "－"))
+        st.caption(
+            "腱反射の髄節レベルは主な目安です（複数の神経根が関わります）。"
+            "内側ハムストリングス反射は健常者でも出にくいことがあるため、左右差の参考にしてください。"
+            "Hoffmann反射・Babinski反射などの病的反射は下の「スペシャルテスト」で入力します。"
+        )
         st.divider()
 
     # --- スペシャルテスト ---
@@ -1181,30 +1260,96 @@ with tab_sensory:
     st.info("入力できたら、上の「⑥ 動作・ADL」タブへ進んでください。")
 
 with tab_adl:
-    # --- 動作観察 ---
-    motion_kito = False
-    m_slr_pronation_r = m_slr_post_r = m_slr_toe_r = m_slr_arch_r = False
-    m_slr_pronation_l = m_slr_post_l = m_slr_toe_l = m_slr_arch_l = False
+    # --- 動作観察（立ち上がり・片脚立位・歩行を枠で分ける） ---
+    # 立ち上がりの観察項目は、立ち上がり動作の相（体幹前傾→殿部離床→伸展→立位保持）に沿って並べる
+    # （Schenkman M, et al. Phys Ther. 1990;70(10):638-648 の相分けを参考）
+    # 荷重の左右差は人工膝関節置換術後などで報告がある（Farquhar SJ, et al. Gait Posture. 2009;30(2):187-191）
+    STS_COMMON_FINDINGS = {
+        "sts_arm_support": "上肢の支持が必要（座面・膝・手すり）",
+        "sts_trunk_flexion": "体幹前傾が不十分（重心の前方移動不足）",
+        "sts_pelvis_posterior": "骨盤後傾位のまま立ち上がる",
+        "sts_posterior_cog": "殿部離床時の後方重心・後方へのふらつき",
+        "sts_momentum": "反動を使って立ち上がる",
+        "motion_kito": "Knee-in Toe-out (KITO)",  # 従来からのキー（保存データとの互換のため変えない）
+        "sts_extension_delay": "伸展相で股関節・体幹の伸展が遅れる",
+        "sts_unstable": "立位直後のふらつき",
+        "sts_multiple_trials": "複数回の試行が必要",
+        "sts_pain": "立ち上がり時の疼痛",
+    }
+    STS_SIDE_FINDINGS = {"unload": "荷重回避（反対側へ偏位）"}
+    # 片脚立位の観察項目（_r／_l をつけたキーで左右別に保存。前半4つは従来からのキー）
+    SLS_FINDINGS = {
+        "m_slr_pronation": "足部回内",
+        "m_slr_post": "後方重心",
+        "m_slr_toe": "足趾への荷重不足",
+        "m_slr_arch": "内側アーチの低下",
+        "m_slr_pelvis_drop": "遊脚側骨盤の下制（Trendelenburg様）",
+        "m_slr_trunk_lean": "体幹の支持側への側屈（Duchenne様）",
+        "m_slr_knee_in": "Knee-in",
+        "m_slr_pain": "保持時の疼痛",
+    }
+    sts_common_checked = []
+    sts_side_checked = {"右": [], "左": []}
+    sls_checked = {"右": [], "左": []}
+    sts_five_seconds = None
+    sts_cs30_count = None
+    sts_condition = ""
     motion_walking = ""
     if joint in ["腰部", "股関節", "膝関節", "足関節"]:
-        st.subheader("👀 動作観察 (立ち上がり・片脚立位・歩行)")
-        c_m1, c_m2, c_m3 = st.columns(3)
-        with c_m1:
-            st.write("『立ち上がり』")
-            motion_kito = st.checkbox("Knee-in Toe-out (KITO)", key="motion_kito")
-        with c_m2:
-            st.write("『片脚立位・右』")
-            m_slr_pronation_r = st.checkbox("足部回内", key="m_slr_pronation_r")
-            m_slr_post_r = st.checkbox("後方重心", key="m_slr_post_r")
-            m_slr_toe_r = st.checkbox("足趾への荷重不足", key="m_slr_toe_r")
-            m_slr_arch_r = st.checkbox("内側アーチの低下", key="m_slr_arch_r")
-        with c_m3:
-            st.write("『片脚立位・左』")
-            m_slr_pronation_l = st.checkbox("足部回内", key="m_slr_pronation_l")
-            m_slr_post_l = st.checkbox("後方重心", key="m_slr_post_l")
-            m_slr_toe_l = st.checkbox("足趾への荷重不足", key="m_slr_toe_l")
-            m_slr_arch_l = st.checkbox("内側アーチの低下", key="m_slr_arch_l")
-        motion_walking = st.text_area("『歩行』に関する観察・特記事項", height=80, placeholder="例：歩行時に股関節伸展代償としての腰椎前弯増強が見られる。", key="motion_walking")
+        st.subheader("👀 動作観察")
+
+        with st.container(border=True):
+            st.markdown("#### 🪑 立ち上がり")
+            c_sts1, c_sts2, c_sts3 = st.columns([1, 1, 2])
+            with c_sts1:
+                sts_five_seconds = st.number_input(
+                    "5回立ち上がり（秒）", min_value=0.0, max_value=120.0, value=None, step=0.1,
+                    format="%.1f", placeholder="未測定", key="sts_five_seconds",
+                    help="5回立ち上がりテスト（Five Times Sit to Stand Test）。腕を胸の前で組み、椅子から5回立ち座りする時間。",
+                )
+            with c_sts2:
+                sts_cs30_count = st.number_input(
+                    "CS-30（回）", min_value=0, max_value=60, value=None, step=1,
+                    format="%d", placeholder="未測定", key="sts_cs30_count",
+                    help="30秒椅子立ち上がりテスト。腕を胸の前で組み、30秒間に立ち上がれた回数。",
+                )
+            with c_sts3:
+                sts_condition = st.text_input(
+                    "条件（任意）", placeholder="例：座面高40cm、上肢使用なし",
+                    key="sts_condition",
+                )
+            st.caption(
+                "参考値は対象（地域在住高齢者、疾患、年齢）によって異なるため、アプリでは判定せず測定値のみ記録します。"
+            )
+            c_sts_common, c_sts_side = st.columns([1.5, 1.5])
+            with c_sts_common:
+                for state_key, label in STS_COMMON_FINDINGS.items():
+                    if st.checkbox(label, key=state_key):
+                        sts_common_checked.append(label)
+            with c_sts_side:
+                for side_name, suffix in (("右", "r"), ("左", "l")):
+                    for finding_key, label in STS_SIDE_FINDINGS.items():
+                        if st.checkbox(f"{side_name}下肢：{label}", key=f"sts_{finding_key}_{suffix}"):
+                            sts_side_checked[side_name].append(label)
+
+        with st.container(border=True):
+            st.markdown("#### 🦩 片脚立位")
+            st.caption("片脚立位時間は「④ バランス」で入力します。ここでは支持脚ごとの観察所見を選びます。")
+            c_sls_r, c_sls_l = st.columns(2)
+            for column, side_name, suffix in ((c_sls_r, "右", "r"), (c_sls_l, "左", "l")):
+                with column:
+                    st.write(f"『{side_name}支持』")
+                    for state_key, label in SLS_FINDINGS.items():
+                        if st.checkbox(label, key=f"{state_key}_{suffix}"):
+                            sls_checked[side_name].append(label)
+
+        with st.container(border=True):
+            st.markdown("#### 🚶 歩行")
+            motion_walking = st.text_area(
+                "歩行に関する観察・特記事項", height=80,
+                placeholder="例：右立脚期が短く、歩行時に股関節伸展代償としての腰椎前弯増強が見られる。",
+                key="motion_walking",
+            )
         st.divider()
 
     # --- ADL評価・観察項目 ---
@@ -1452,6 +1597,27 @@ mmt_table_lines = build_text_table(
 if mmt_normal_items:
     mmt_table_lines.append(f"　その他（左右ともMMT5）：{'、'.join(mmt_normal_items)}")
 
+# 腱反射（プレビューと送信内容で同じリストを使う）
+reflex_prompt_items = format_reflex_prompt_items(reflex_results, segment_reflexes)
+
+# 動作観察（立ち上がり・片脚立位・歩行）。プレビューと送信内容で同じリストを使う
+motion_parts = []
+if joint in ["腰部", "股関節", "膝関節", "足関節"]:
+    sts_line = build_sit_to_stand_line(
+        findings_common=sts_common_checked,
+        findings_right=sts_side_checked["右"],
+        findings_left=sts_side_checked["左"],
+        five_times_seconds=sts_five_seconds,
+        cs30_count=sts_cs30_count,
+        condition=sts_condition,
+    )
+    if sts_line: motion_parts.append(f"立ち上がり:{sts_line}")
+    if sls_checked["右"]: motion_parts.append("片脚立位(右支持):" + "・".join(sls_checked["右"]))
+    if sls_checked["左"]: motion_parts.append("片脚立位(左支持):" + "・".join(sls_checked["左"]))
+    if motion_walking: motion_parts.append(f"歩行:{motion_walking}")
+
+motion_prompt_line = f"\n・動作観察：{' ／ '.join(motion_parts)}" if motion_parts else ""
+
 # Gemini送信内容の要約プレビュー
 preview_rom_items = rom_prompt_items
 preview_mmt_items = mmt_prompt_items
@@ -1485,6 +1651,9 @@ if balance_evaluation_enabled:
     balance_preview_block = "- **バランス評価**:\n" + "\n".join(
         f"  - {item}" for item in balance_preview_items
     ) + "\n"
+reflex_preview_block = (
+    f"- **腱反射**: {summarize_items(reflex_prompt_items)}\n" if segment_reflexes else ""
+)
 pt_free_text_preview = (
     summarize_free_text(pt_observation) if normalized_pt_observation else "入力なし"
 )
@@ -1509,7 +1678,8 @@ def render_generation_panel(panel):
 - **MMT（測定値）**: {summarize_items(preview_mmt_items)}
 - **握力**: {grip_strength_preview}
 - **関節弛緩性**: {laxity_preview} / 合計{laxity_score:.1f}点
-{balance_preview_block}- **陽性テスト**: {summarize_items(preview_special_items)}
+{balance_preview_block}{reflex_preview_block}- **動作観察**: {" ／ ".join(motion_parts) if motion_parts else "特記なし"}
+- **陽性テスト**: {summarize_items(preview_special_items)}
 - **ADL制限**: {summarize_items(preview_adl_items)} / 特記：{summarize_free_text(adl_notes)}
 - **観察所見（姿勢・変形・歩行など）**: {summarize_items(preview_observation_items)}
 - **問診**: {summarize_free_text(interview_notes)}
@@ -1529,6 +1699,7 @@ def render_generation_panel(panel):
         "職業": occupation,
         "疼痛の特記事項": pain_notes,
         "歩行の特記事項": motion_walking,
+        "立ち上がりの条件": sts_condition,
         "TUGの歩行補助具・介助条件": tug_condition,
         "ADLの特記事項": adl_notes,
         "問診": interview_notes,
@@ -1633,17 +1804,12 @@ def render_generation_panel(panel):
             observation_str = "、".join(preview_observation_items) if preview_observation_items else "特記なし"
             if adl_notes: adl_str += f" / 特記：{adl_notes}"
 
-            motion_prompt_line = ""
-            if joint in ["腰部", "股関節", "膝関節", "足関節"]:
-                m_parts = []
-                if motion_kito: m_parts.append("立ち上がり:KITO")
-                slr_issues_r = [txt for cond, txt in zip([m_slr_pronation_r, m_slr_post_r, m_slr_toe_r, m_slr_arch_r], ["足部回内", "後方重心", "足趾荷重不足", "内側アーチ低下"]) if cond]
-                slr_issues_l = [txt for cond, txt in zip([m_slr_pronation_l, m_slr_post_l, m_slr_toe_l, m_slr_arch_l], ["足部回内", "後方重心", "足趾荷重不足", "内側アーチ低下"]) if cond]
-                if slr_issues_r: m_parts.append("片脚立位(右):" + "、".join(slr_issues_r))
-                if slr_issues_l: m_parts.append("片脚立位(左):" + "、".join(slr_issues_l))
-                if motion_walking: m_parts.append(f"歩行:{motion_walking}")
-                if m_parts: motion_prompt_line = f"\n・動作観察：{'、'.join(m_parts)}"
-
+            # 腱反射（頸部・腰部）。検査した反射だけを送る
+            reflex_prompt_line = (
+                f"\n・腱反射（括弧内は主な髄節レベルの目安）：{'、'.join(reflex_prompt_items)}"
+                if reflex_prompt_items
+                else ""
+            )
             flexibility_str = ""
             if joint == "腰部":
                 flex_items = []
@@ -1696,7 +1862,7 @@ def render_generation_panel(panel):
                     common_data += "　未測定\n"
 
             common_data += f"""・MMT（測定値）：{"、".join(mmt_list) if mmt_list else "特記なし"}{mmt_comparison_note}
-・感覚異常：{"、".join(sensory_pos) if sensory_pos else "特記なし"}
+・感覚異常：{"、".join(sensory_pos) if sensory_pos else "特記なし"}{reflex_prompt_line}
 ・陽性テスト：{"、".join(special_pos) if special_pos else "特記なし"}
 ・動作/制限(ADL)：{adl_str}
 ・観察所見（姿勢・変形・歩行など。ADLではない）：{observation_str}
@@ -1805,6 +1971,7 @@ def render_generation_panel(panel):
 ・結果が複数行になる場合も、各結果行の先頭へ全角スペース「　」を1つ入れてください。箇条書きにする場合は「　・結果」の形式にしてください。
 ・疼痛、関節可動域、関節弛緩性テスト、筋力、握力、感覚、スペシャルテスト、理学療法評価、ADL、および出力するその他の評価項目を同じ形式に統一してください。測定対象外などで項目を出力しない場合を除き、項目名だけを出力して結果を空欄にしないでください。
 ・筋力は筋名とMMTの値のみを記載し、髄節レベル（神経根・神経支配）は記載しないでください。
+・腱反射のデータがある場合は、感覚の次に「腱反射：」の項目を設け、反射名と左右のグレードを入力どおりに記載してください（髄節レベルの括弧は書かない）。腱反射の結果だけで障害髄節を断定しないでください。
 ・次のレイアウト例に従ってください。例の筋名・数値・左右はすべて架空であり、評価結果として流用してはいけません。与えられたデータを変更・要約せずに記載し、入力データに片側の値しかない項目は、その側だけを記載してください。入力されていない反対側の値や項目を推測で補ってはいけません。
   疼痛：
   　安静時0、夜間時0、動作時0
