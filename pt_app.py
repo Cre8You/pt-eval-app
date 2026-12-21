@@ -82,9 +82,9 @@ from pt_app_utils import count_entered_values
 from pt_app_utils import build_sit_to_stand_line
 
 # アプリのバージョン情報
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.12.1"
 APP_UPDATED_DATE = "2026年12月22日"
-APP_UPDATE_SUMMARY = "プロトコールの週数に具体的な日付を表示・足関節のMMTに中殿筋を追加・使用したAIモデルを見やすく表示"
+APP_UPDATE_SUMMARY = "AIモデルが混雑しているときも自動で次のモデルへ切り替え・最新のFlashモデルを優先（v1.12.0：プロトコールの日付表示、足関節MMTに中殿筋、AIモデル表示）"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")

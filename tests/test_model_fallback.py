@@ -33,11 +33,11 @@ class ModelFallbackTest(unittest.TestCase):
         available = ["models/gemini-2.5-flash", "models/gemini-3-flash-preview", "models/gemini-2.5-flash-image", "models/gemini-9-flash"]
         self.assertEqual(
             order_candidate_models(available),
-            ["gemini-3-flash-preview", "gemini-2.5-flash", "gemini-9-flash"],
+            ["gemini-9-flash", "gemini-3-flash-preview", "gemini-2.5-flash"],
         )
 
     def test_uses_preferred_list_when_listing_fails(self):
-        self.assertEqual(order_candidate_models([])[0], "gemini-3.6-flash")
+        self.assertEqual(order_candidate_models([])[0], "gemini-3.8-flash")
 
     def test_manual_choice_goes_first(self):
         self.assertEqual(order_candidate_models(["gemini-2.5-flash", "gemini-3-flash-preview"], first="gemini-2.5-flash")[0], "gemini-2.5-flash")
@@ -68,11 +68,29 @@ class ModelFallbackTest(unittest.TestCase):
 
     def test_paid_key_tries_pro_first_then_flash(self):
         from pt_app_utils import order_paid_candidate_models
-        available = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-9.9-pro-preview", "gemini-3.5-flash", "gemini-2.5-pro-preview-tts"]
+        available = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-9.9-pro-preview", "gemini-3.6-flash", "gemini-2.5-pro-preview-tts"]
         ordered = order_paid_candidate_models(available)
-        self.assertEqual(ordered[:2], ["gemini-2.5-pro", "gemini-9.9-pro-preview"])
+        self.assertEqual(ordered[:2], ["gemini-9.9-pro-preview", "gemini-2.5-pro"])
         self.assertNotIn("gemini-2.5-pro-preview-tts", ordered)
-        self.assertEqual(ordered[2:], ["gemini-3.5-flash", "gemini-2.5-flash"])
+        self.assertEqual(ordered[2:], ["gemini-3.6-flash", "gemini-2.5-flash"])
+
+    def test_newest_models_come_first(self):
+        from pt_app_utils import order_paid_candidate_models
+        available = [
+            "gemini-2.5-flash", "gemini-3.1-pro-preview", "gemini-3.1-pro-preview-customtools", "gemini-3.5-flash",
+            "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-argon",
+            "gemini-embedding-2", "gemini-robotics-er-2-preview",
+        ]
+        flash = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite"]
+        self.assertEqual(order_candidate_models(available), flash)
+        self.assertEqual(order_paid_candidate_models(available), ["gemini-3.1-pro-preview"] + flash)
+
+    def test_falls_back_when_model_is_overloaded(self):
+        for code, status in ((503, "UNAVAILABLE"), (500, "INTERNAL"), (504, "DEADLINE_EXCEEDED")):
+            with self.subTest(code=code):
+                models = _Models({"new": ApiError(code, status, "high demand"), "old": "ok"})
+                response, used, _ = generate_with_fallback(SimpleNamespace(models=models), ["new", "old"], "hi")
+                self.assertEqual((response.text, used), ("ok", "old"))
 
     def test_free_key_never_uses_pro(self):
         self.assertNotIn("gemini-2.5-pro", order_candidate_models(["gemini-2.5-pro", "gemini-2.5-flash"]))
