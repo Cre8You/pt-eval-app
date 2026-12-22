@@ -1,4 +1,5 @@
 import base64
+import calendar
 import datetime
 import hashlib
 import json
@@ -1058,7 +1059,17 @@ def build_output_file_name(joint, is_reevaluation, generated_at):
     return f"PTカルテ_{generated_at:%Y%m%d_%H%M%S}_{safe_joint}_{mode}.txt"
 
 
-def build_output_download_text(display_text, *, joint, is_reevaluation, generated_at):
+def format_used_models(used_model, protocol_model=None):
+    """使用したAIモデルを「カルテ・計画書：〇〇／プロトコール検索：〇〇」の形にする。"""
+    parts = []
+    if used_model:
+        parts.append(f"カルテ・計画書：{used_model}")
+    if protocol_model:
+        parts.append(f"プロトコール検索：{protocol_model}")
+    return "／".join(parts)
+
+
+def build_output_download_text(display_text, *, joint, is_reevaluation, generated_at, used_models=""):
     """Return the saved text with a short header; patient identifiers are not added."""
     mode = "計画書更新" if is_reevaluation else "初回評価"
     header = (
@@ -1066,7 +1077,8 @@ def build_output_download_text(display_text, *, joint, is_reevaluation, generate
         f"生成日時：{generated_at:%Y/%m/%d %H:%M:%S}（日本時間）\n"
         f"評価部位：{joint}\n"
         f"モード：{mode}\n"
-        "----------------------------------------\n"
+        + (f"使用したAIモデル：{used_models}\n" if used_models else "")
+        + "----------------------------------------\n"
     )
     return header + str(display_text or "")
 
@@ -1243,7 +1255,8 @@ def build_protocol_prompt(keyword, base_date):
 基準日：{date_text}
 【条件】
 ・基準日時点で公開されている情報のうち、最新でエビデンスレベルの高いもの（診療ガイドライン、システマティックレビュー・メタアナリシス、ランダム化比較試験、学会・専門機関の公式プロトコール）を優先してください。基準日より後に公開された情報は使わないでください。
-・時期（受傷後・術後の週数など）ごとの目標、主な運動内容、次の段階へ進む基準、注意点・禁忌を、箇条書きで簡潔にまとめてください（全体で600文字程度まで）。
+・時期（受傷後・術後の週数など）ごとに見出しの行を作り、「■ 術後0〜2週：見出し」「■ 術後2〜6週：見出し」「■ 術後12週以降：見出し」のように、行の先頭を「■」、時期を起算日からの経過週数（難しい場合は経過月数）で、前の時期と切れ目なく書いてください。具体的な年月日はアプリが付けるため、書かないでください。
+・見出しごとに、その時期の目標、主な運動内容、次の段階へ進む基準、注意点・禁忌を、箇条書きで簡潔にまとめてください（全体で600文字程度まで）。
 ・各内容には根拠となる出典（団体名または著者、タイトル、発行年）とエビデンスの種類（ガイドラインの推奨度、システマティックレビュー、RCTなど）を付けてください。
 ・検索で確認できなかった内容や、出典がはっきりしない内容は【要確認】と明記し、推測で補わないでください。
 ・強調記号（アスタリスクなど）は使わず、挨拶や前置きは不要です。
@@ -1273,11 +1286,144 @@ def extract_grounding_sources(response, limit=PROTOCOL_MAX_SOURCES):
     return sources
 
 
-def build_protocol_section(keyword, base_date, protocol_text, sources):
-    """出力の最後に付ける【参考プロトコール】の文章を作る。"""
+# --- プロトコールの週数に具体的な日付を付ける ---
+# 日付の計算はAIに任せず、アプリが起算日（手術日・受傷日など）から行う。
+# 出典の「12週のRCT」などに誤って日付を付けないよう、時期の見出し行だけを対象にする。
+_PERIOD_UNIT = r"(?:週|[かカヶケヵ箇]月|日|年)"
+_PERIOD_DASH = r"[〜～~\-－–—−‐ー]"
+_PERIOD_PATTERN = re.compile(
+    r"(?<![\d.月週])(?P<ordinal>第)?(?P<first>\d{1,3})\s*"
+    rf"(?:(?P<first_unit>{_PERIOD_UNIT})(?P<first_mark>間?目?))?"
+    rf"(?:\s*(?:{_PERIOD_DASH}|から)\s*第?(?P<last>\d{{1,3}})\s*(?P<last_unit>{_PERIOD_UNIT})(?P<last_mark>間?目?))?"
+    rf"(?P<suffix>\s*(?:以降|以後|以内|まで|から|{_PERIOD_DASH}))?"
+)
+_PERIOD_PREFIX = r"(?:術後|手術後|受傷後|発症後|損傷後|固定後|開始後)"
+# 「■ …」「フェーズ1 …」などの見出し行
+_PHASE_HEADING_PATTERN = re.compile(r"^[\s*]*(?:[■◆▼□【]|#+\s|フェーズ|ステージ|Phase|第\s*\d+\s*(?:期|相))", re.IGNORECASE)
+# 「術後0〜2週：…」のように、行の先頭が時期で始まる見出し行
+_LEADING_PERIOD_PATTERN = re.compile(rf"^[\s*・●\-]*(?P<prefix>{_PERIOD_PREFIX})?\s*(?=第?\d)")
+_NON_PHASE_HEADING_PATTERN = re.compile(r"出典|文献|エビデンス|根拠|参考|術前")
+_PHASE_HEADING_MAX_LENGTH = 80
+
+
+def _add_period(start_date, amount, unit):
+    """起算日に「週・か月・日・年」を足した日付を返す。月末をまたぐ場合はその月の末日にする。"""
+    if unit == "週":
+        return start_date + datetime.timedelta(days=7 * amount)
+    if unit == "日":
+        return start_date + datetime.timedelta(days=amount)
+    months = amount * 12 if unit == "年" else amount
+    month_index = start_date.month - 1 + months
+    year, month = start_date.year + month_index // 12, month_index % 12 + 1
+    return datetime.date(year, month, min(start_date.day, calendar.monthrange(year, month)[1]))
+
+
+def _period_marks(match):
+    """時期の後ろに付く「間」「目」を取り出す（例：2週間→「間」、3週目→「目」）。"""
+    return (match["first_mark"] or "") + (match["last_mark"] or "")
+
+
+def _format_period_dates(match, start_date):
+    """見出しの時期（正規表現の一致結果）を日付の文字列にする。計算できなければ None。"""
+    first, last = int(match["first"]), match["last"]
+    last_unit = match["last_unit"] or match["first_unit"]
+    first_unit = match["first_unit"] or last_unit
+    if not first_unit:
+        return None
+    suffix = (match["suffix"] or "").strip()
+    # 「第3週」「3週目」は3番目の週（経過2週〜3週の前日）を指す。日数は「術後1日目＝翌日」と数える
+    is_nth = bool(match["ordinal"] or "目" in _period_marks(match)) and first > 0 and first_unit != "日"
+    start = _add_period(start_date, first - 1 if is_nth else first, first_unit)
+    if last is not None:
+        end = _add_period(start_date, int(last), last_unit)
+    elif is_nth:
+        end = _add_period(start_date, first, first_unit)
+    else:
+        end = start
+    if is_nth:
+        end -= datetime.timedelta(days=1)
+    if end < start:
+        return None
+    start_text, end_text = f"{start:%Y/%m/%d}", f"{end:%Y/%m/%d}"
+    if suffix in ("以内", "まで"):
+        return f"〜{end_text}" if last is None else f"{start_text}〜{end_text}"
+    if suffix and last is None:
+        return f"{start_text}〜"
+    if "間" in _period_marks(match) and last is None:
+        return f"{start_date:%Y/%m/%d}〜{end_text}"  # 「術後2週間」は起算日からの2週間
+    if start == end:
+        return start_text
+    return f"{start_text}〜{end_text}" + ("以降" if suffix in ("以降", "以後") else "")
+
+
+def _find_heading_period(line):
+    """時期の見出し行なら、時期の部分の一致結果を返す。見出しでなければ None。"""
+    if len(line) > _PHASE_HEADING_MAX_LENGTH or _NON_PHASE_HEADING_PATTERN.search(line):
+        return None
+    if _PHASE_HEADING_PATTERN.match(line):
+        for match in _PERIOD_PATTERN.finditer(line):
+            if match["first_unit"] or match["last_unit"]:
+                return match
+        return None
+    leading = _LEADING_PERIOD_PATTERN.match(line)
+    if not leading:
+        return None
+    match = _PERIOD_PATTERN.match(line, leading.end())
+    if not match or not (match["first_unit"] or match["last_unit"]):
+        return None
+    # 「2〜3週に1回」「6週間の運動」などの説明文は、見出しではないので除く
+    if not (leading["prefix"] or (match["last"] and "間" not in _period_marks(match))):
+        return None
+    return match if re.match(r"[\s*]*(?:$|[：:（(])", line[match.end():]) else None
+
+
+def add_dates_to_protocol(protocol_text, start_date):
+    """プロトコールの時期の見出しに具体的な日付を付け、(文章, 日付を付けた数) を返す。"""
+    lines = []
+    dated_count = 0
+    for line in str(protocol_text).splitlines():
+        match = _find_heading_period(line)
+        try:
+            dates = _format_period_dates(match, start_date) if match else None
+        except (OverflowError, ValueError):
+            dates = None
+        if dates:
+            before, after = line[:match.end()], line[match.end():]
+            in_brackets = before.count("（") + before.count("(") > before.count("）") + before.count(")")
+            line = f"{before}／{dates}{after}" if in_brackets else f"{before}（{dates}）{after}"
+            dated_count += 1
+        lines.append(line)
+    return "\n".join(lines), dated_count
+
+
+def resolve_protocol_start_date(keyword, start_date, onset_date):
+    """週数を数え始める日を決め、(日付, 呼び名) を返す。決められなければ (None, "")。
+
+    起算日が空欄なら発症日を使う。ただし術後のキーワードでは、発症日と手術日が
+    違うことが多く誤った日付になるため、発症日では代用しない。
+    """
+    if start_date is not None:
+        return start_date, "入力した起算日"
+    if "術" in str(keyword or "") or onset_date is None:
+        return None, ""
+    return onset_date, "発症日"
+
+
+def build_protocol_section(keyword, base_date, protocol_text, sources, start_date=None, start_label=""):
+    """出力の最後に付ける【参考プロトコール】の文章を作る。start_date があれば週数に日付を付ける。"""
+    if start_date is None:
+        date_note = "具体的な日付：起算日（手術日など）が未入力のため、週数だけを表示しています。"
+    else:
+        protocol_text, dated_count = add_dates_to_protocol(protocol_text, start_date)
+        date_note = (
+            f"具体的な日付：{start_date:%Y/%m/%d}（{start_label or '起算日'}）を0週として計算した目安です。"
+            if dated_count
+            else "具体的な日付：時期の見出しを読み取れなかったため、付けられませんでした【要確認】"
+        )
     date_text = base_date.strftime("%Y/%m/%d") if hasattr(base_date, "strftime") else str(base_date)
     lines = [
         f"【参考プロトコール：{str(keyword).strip()}（基準日 {date_text}）】",
+        date_note,
         str(protocol_text).strip(),
     ]
     if sources:

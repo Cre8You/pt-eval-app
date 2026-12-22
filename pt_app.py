@@ -25,6 +25,8 @@ from pt_app_utils import find_instruction_leftovers
 from pt_app_utils import split_check_items
 from pt_app_utils import build_protocol_prompt
 from pt_app_utils import build_protocol_section
+from pt_app_utils import format_used_models
+from pt_app_utils import resolve_protocol_start_date
 from pt_app_utils import extract_grounding_sources
 from pt_app_utils import PREFERRED_SEARCH_MODELS
 from pt_app_utils import order_candidate_models
@@ -80,9 +82,9 @@ from pt_app_utils import count_entered_values
 from pt_app_utils import build_sit_to_stand_line
 
 # アプリのバージョン情報
-APP_VERSION = "1.11.0"
-APP_UPDATED_DATE = "2026年12月18日"
-APP_UPDATE_SUMMARY = "腱反射（髄節レベル別）・腰部キーマッスルとバランス・ROMの関節ごと折りたたみ・立ち上がり評価を追加"
+APP_VERSION = "1.12.0"
+APP_UPDATED_DATE = "2026年12月22日"
+APP_UPDATE_SUMMARY = "プロトコールの週数に具体的な日付を表示・足関節のMMTに中殿筋を追加・使用したAIモデルを見やすく表示"
 
 # ページ設定
 st.set_page_config(page_title="理学療法評価AIアシスタント", layout="wide")
@@ -171,7 +173,7 @@ JOINT_CONFIG = {
     },
     "足関節": {
         "rom": ROM_REFERENCE_VALUES["足関節"],
-        "mmt": ["前脛骨筋", "長腓骨筋", "短腓骨筋", "第三腓骨筋", "下腿三頭筋", "足趾屈筋", "足趾伸筋"],
+        "mmt": ["前脛骨筋", "長腓骨筋", "短腓骨筋", "第三腓骨筋", "下腿三頭筋", "足趾屈筋", "足趾伸筋", "中殿筋"],
         "sensory": [],
         "special": ["前方引き出し(ATFL)", "内反ストレス(CFL)", "外反ストレス(三角靭帯)", "トンプソンテスト", "スクイーズ(脛腓)", "衝突試験", "Tinelサイン(足根管)", "モートンテスト", "Windlassテスト", "外旋ストレス(Kleiger)", "片脚Heel raise", "Silfverskiöldテスト"],
         "check": ["蹴り出しの弱さ", "扁平足", "外反母趾", "内反小趾", "Toe-out", "階段下り困難", "しゃがみ込み困難"]
@@ -419,7 +421,9 @@ def restore_input_defaults():
             del st.session_state[key]
         elif is_backup_target_key(key):
             current_value = st.session_state[key]
-            if isinstance(current_value, datetime.date):
+            if key == "protocol_start_date":
+                st.session_state[key] = None  # 起算日は空欄が初期値（今日を入れると誤った日付計算になる）
+            elif isinstance(current_value, datetime.date):
                 st.session_state[key] = today  # 日付は今日（日本時間）に戻す
             elif key in defaults:
                 st.session_state[key] = copy.deepcopy(defaults[key])
@@ -1462,13 +1466,20 @@ with tab_consider:
         )
     # --- プロトコール（任意）：キーワードがあれば、基準日時点の高エビデンスなプロトコールをWeb検索して追記 ---
     st.subheader("📚 プロトコール（任意）")
-    protocol_keyword_column, protocol_date_column = st.columns([2, 1])
+    protocol_keyword_column, protocol_start_column, protocol_date_column = st.columns([2, 1, 1])
     with protocol_keyword_column:
         protocol_keyword = st.text_input(
             "キーワード",
             key="protocol_keyword",
             placeholder="例：ACL再建術後、腱板修復術後、人工膝関節置換術後",
             help="空欄ならプロトコールは付けません。疾患名・術式など一般的な言葉だけを入力してください。",
+        )
+    with protocol_start_column:
+        protocol_start_date = st.date_input(
+            "起算日（手術日など）",
+            value=None,
+            key="protocol_start_date",
+            help="手術日や受傷日を入れます。この日を0週として、プロトコールの週数に具体的な日付を付けます。空欄なら発症日を使います（術後のキーワードでは入力が必要です）。",
         )
     with protocol_date_column:
         protocol_base_date = st.date_input(
@@ -1477,8 +1488,17 @@ with tab_consider:
             key="protocol_base_date",
             help="この日の時点で公開されている情報だけを使うよう指示します。",
         )
+    # 週数を日付に直すときの起算日（日付はアプリが計算し、起算日はGeminiへ送らない）
+    protocol_day_zero, protocol_day_zero_label = resolve_protocol_start_date(
+        protocol_keyword, protocol_start_date, onset_date
+    )
+    if protocol_keyword.strip():
+        if protocol_day_zero is None:
+            st.warning("術後のプロトコールに日付を付けるには、起算日に手術日を入れてください（空欄のままなら週数だけを表示します）。")
+        else:
+            st.caption(f"📅 {protocol_day_zero:%Y/%m/%d}（{protocol_day_zero_label}）を0週として、週数に日付を付けます。")
     st.caption(
-        "Google検索にはキーワードと基準日だけを使い、患者さんの評価データは送りません。"
+        "Google検索にはキーワードと基準日だけを使い、患者さんの評価データや起算日は送りません。"
         f"検索は無料キーでも使える {PREFERRED_SEARCH_MODELS[0]} を優先して行います（無料枠は1日あたりの回数に上限があります）。"
     )
 
@@ -2129,11 +2149,12 @@ def render_generation_panel(panel):
 
             # プロトコール：キーワードがある場合だけ、検索グラウンディングつきで別に問い合わせる
             protocol_warning = None
+            protocol_model = None
             if protocol_keyword.strip():
                 try:
                     with st.spinner(f"「{protocol_keyword.strip()}」のプロトコールを検索中です..."):
                         # 検索つきで使えるモデルを順に試す（無料枠で検索できるモデルが先頭）
-                        protocol_response, _, _ = generate_with_fallback(
+                        protocol_response, protocol_search_model, _ = generate_with_fallback(
                             gemini_client,
                             order_candidate_models(available_models, preferred=PREFERRED_SEARCH_MODELS),
                             build_protocol_prompt(protocol_keyword, protocol_base_date),
@@ -2147,6 +2168,7 @@ def render_generation_panel(panel):
                     protocol_text = None
                     protocol_warning = f"プロトコールの検索に失敗したため、追記しませんでした。\n\n{safe_message}"
                 if protocol_text and protocol_text.strip():
+                    protocol_model = protocol_search_model
                     display_text = (
                         f"{display_text}\n\n"
                         + build_protocol_section(
@@ -2154,6 +2176,8 @@ def render_generation_panel(panel):
                             protocol_base_date,
                             protocol_text,
                             extract_grounding_sources(protocol_response),
+                            start_date=protocol_day_zero,
+                            start_label=protocol_day_zero_label,
                         )
                     )
                 elif protocol_warning is None:
@@ -2168,6 +2192,7 @@ def render_generation_panel(panel):
                     joint=joint,
                     is_reevaluation=is_reevaluation_output,
                     generated_at=generated_at,
+                    used_models=format_used_models(used_model, protocol_model),
                 ),
                 "file_name": build_output_file_name(
                     joint,
@@ -2182,6 +2207,7 @@ def render_generation_panel(panel):
                 "translation_warning": translation_warning,
                 "protocol_warning": protocol_warning,
                 "used_model": used_model,
+                "protocol_model": protocol_model,
                 "model_failures": model_failures,
                 "generation_seconds": generation_seconds,
             }
@@ -2206,7 +2232,10 @@ def render_generation_panel(panel):
                 if generation_result.get("generation_seconds") is not None
                 else ""
             )
-            st.caption(f"使用したAIモデル：{generation_result['used_model']}{seconds_note}{switched_note}")
+            used_models_text = format_used_models(
+                generation_result["used_model"], generation_result.get("protocol_model")
+            )
+            st.info(f"🤖 使用したAIモデル｜{used_models_text}{seconds_note}{switched_note}")
             if generation_result.get("model_failures"):
                 with st.expander("飛ばしたモデルの詳細（管理者向け）"):
                     st.markdown("\n".join(f"- {model}：{detail}" for model, detail in generation_result["model_failures"]))
